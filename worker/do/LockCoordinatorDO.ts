@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type {
+  LockAdminActionType,
   LockLiveStatus,
   LockTransitionOutcome,
   LockTwinState,
@@ -166,6 +167,20 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         reason_code TEXT NOT NULL,
         occurred_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS lock_admin_intent_log (
+        intent_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        zone_id TEXT NOT NULL,
+        door_id TEXT,
+        actor_admin_id TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        op_fingerprint TEXT,
+        status TEXT NOT NULL CHECK (status IN ('COMMITTED', 'REJECTED', 'CANCELLED')),
+        affected_doors_count INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT,
+        recorded_at INTEGER NOT NULL
+      );
     `);
     this.ctx.storage.transactionSync(() => {
       const cmdCols = new Set(
@@ -204,6 +219,18 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       if (!fenceCols.has('fence_state')) {
         this.ctx.storage.sql.exec(
           "ALTER TABLE lock_request_fences ADD COLUMN fence_state TEXT NOT NULL DEFAULT 'ACTIVE'",
+        );
+      }
+
+      const adminIntentCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>('PRAGMA table_info(lock_admin_intent_log)')
+          .toArray()
+          .map((c) => c.name),
+      );
+      if (!adminIntentCols.has('op_fingerprint')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE lock_admin_intent_log ADD COLUMN op_fingerprint TEXT',
         );
       }
     });
@@ -287,7 +314,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     );
   }
 
-  private async rescheduleNextRelockAlarm(): Promise<void> {
+  private getNextRelockDeadlineMs(): number | null {
     const nextRows = this.ctx.storage.sql
       .exec<{ next_relock: number | null }>(
         `SELECT MIN(relock_at) AS next_relock
@@ -295,12 +322,51 @@ export class LockCoordinatorDO extends DurableObject<Env> {
          WHERE lock_state = 'UNLOCKED' AND relock_at IS NOT NULL`,
       )
       .toArray();
-    const nextRelock = nextRows[0]?.next_relock ?? null;
+    return nextRows[0]?.next_relock ?? null;
+  }
+
+  /**
+   * Arms the DO alarm at `targetMs` (or preserves an earlier existing alarm)
+   * without ever deleting a valid existing alarm. Throws if alarm storage fails.
+   */
+  private async ensureAlarmArmedForDeadline(targetMs: number): Promise<void> {
+    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (currentAlarm === null || targetMs < currentAlarm) {
+      await this.ctx.storage.setAlarm(targetMs);
+    }
+  }
+
+  private async rescheduleNextRelockAlarm(nowMs = Date.now()): Promise<void> {
+    const nextRelock = this.getNextRelockDeadlineMs();
     if (nextRelock === null) {
       await this.ctx.storage.deleteAlarm();
-    } else {
-      await this.ctx.storage.setAlarm(nextRelock);
+      return;
     }
+    // Clamp to at least nowMs + 1 to prevent infinite immediate-retry loops if called at boundary
+    const safeTarget = Math.max(nextRelock, nowMs + 1);
+    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (currentAlarm === null || currentAlarm !== safeTarget) {
+      // Overwrite atomically without deleting first; never postpone an earlier valid deadline
+      const chosenTarget =
+        currentAlarm !== null && currentAlarm > nowMs && currentAlarm < safeTarget
+          ? currentAlarm
+          : safeTarget;
+      await this.ctx.storage.setAlarm(chosenTarget);
+    }
+  }
+
+  private async recoverExpiredAndMissingAlarms(nowMs: number): Promise<LockLiveStatus[]> {
+    let relocked: LockLiveStatus[] = [];
+    this.ctx.storage.transactionSync(() => {
+      relocked = this.processExpiredRelocks(nowMs);
+    });
+    const nextRelock = this.getNextRelockDeadlineMs();
+    if (nextRelock !== null) {
+      await this.ensureAlarmArmedForDeadline(Math.max(nextRelock, nowMs + 1));
+    } else if (relocked.length > 0 || (await this.ctx.storage.getAlarm()) !== null) {
+      await this.ctx.storage.deleteAlarm();
+    }
+    return relocked;
   }
 
   private processExpiredRelocks(nowMs: number): LockLiveStatus[] {
@@ -414,6 +480,228 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     return { ok: true, kind: 'LockCoordinatorDO' };
   }
 
+  async getAdminIntentOutcome(input: {
+    orgId: string;
+    zoneId: string;
+    intentId: string;
+    nowMs?: number;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    found: boolean;
+    status?: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+    actionType?: LockAdminActionType;
+    doorId?: string | null;
+    actorAdminId?: string;
+    affectedDoorsCount?: number;
+    errorCode?: string | null;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = input.nowMs ?? Date.now();
+      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+      if (!scope.ok) return { ok: false, error: scope.error, found: false };
+
+      const row = this.ctx.storage.sql
+        .exec<{
+          intent_id: string;
+          org_id: string;
+          zone_id: string;
+          door_id: string | null;
+          actor_admin_id: string;
+          action_type: LockAdminActionType;
+          status: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+          affected_doors_count: number;
+          error_code: string | null;
+        }>(
+          'SELECT * FROM lock_admin_intent_log WHERE intent_id = ? LIMIT 1',
+          input.intentId,
+        )
+        .toArray()[0];
+
+      if (!row) {
+        return { ok: true, found: false };
+      }
+      if (row.org_id !== scope.orgId || row.zone_id !== scope.zoneId) {
+        return { ok: false, error: 'do_tenant_mismatch', found: false };
+      }
+      return {
+        ok: true,
+        found: true,
+        status: row.status,
+        actionType: row.action_type,
+        doorId: row.door_id,
+        actorAdminId: row.actor_admin_id,
+        affectedDoorsCount: row.affected_doors_count,
+        errorCode: row.error_code,
+      };
+    });
+  }
+
+  async cancelAdminIntent(input: {
+    orgId: string;
+    zoneId: string;
+    intentId: string;
+    actorAdminId: string;
+    actionType: LockAdminActionType;
+    doorId?: string | null;
+    nowMs?: number;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    outcome?: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+    affectedDoorsCount?: number;
+    errorCode?: string | null;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = input.nowMs ?? Date.now();
+      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+      if (!scope.ok) return { ok: false, error: scope.error };
+
+      const existing = this.ctx.storage.sql
+        .exec<{
+          org_id: string;
+          zone_id: string;
+          door_id: string | null;
+          actor_admin_id: string;
+          action_type: LockAdminActionType;
+          status: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+          affected_doors_count: number;
+          error_code: string | null;
+        }>(
+          `SELECT org_id, zone_id, door_id, actor_admin_id, action_type, status, affected_doors_count, error_code
+           FROM lock_admin_intent_log WHERE intent_id = ? LIMIT 1`,
+          input.intentId,
+        )
+        .toArray()[0];
+
+      if (existing) {
+        if (existing.org_id !== scope.orgId || existing.zone_id !== scope.zoneId) {
+          return { ok: false, error: 'do_tenant_mismatch' };
+        }
+        if (
+          (existing.door_id ?? null) !== (input.doorId ?? null) ||
+          existing.actor_admin_id !== input.actorAdminId ||
+          existing.action_type !== input.actionType
+        ) {
+          return { ok: false, error: 'intent_id_conflict' };
+        }
+        return {
+          ok: true,
+          outcome: existing.status,
+          affectedDoorsCount: existing.affected_doors_count,
+          errorCode: existing.error_code,
+        };
+      }
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO lock_admin_intent_log (
+           intent_id, org_id, zone_id, door_id, actor_admin_id, action_type,
+           status, affected_doors_count, error_code, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'CANCELLED', 0, 'intent_cancelled', ?)`,
+        input.intentId,
+        scope.orgId,
+        scope.zoneId,
+        input.doorId ?? null,
+        input.actorAdminId,
+        input.actionType,
+        nowMs,
+      );
+
+      return { ok: true, outcome: 'CANCELLED', errorCode: 'intent_cancelled' };
+    });
+  }
+
+  private lookupAndValidateAdminIntent(expected: {
+    intentId?: string;
+    orgId: string;
+    zoneId: string;
+    doorId: string | null;
+    actorAdminId: string;
+    actionType: LockAdminActionType;
+    opFingerprint: string;
+  }): {
+    found: boolean;
+    conflict: boolean;
+    status?: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+    errorCode?: string | null;
+  } {
+    if (!expected.intentId) return { found: false, conflict: false };
+    const row = this.ctx.storage.sql
+      .exec<{
+        org_id: string;
+        zone_id: string;
+        door_id: string | null;
+        actor_admin_id: string;
+        action_type: LockAdminActionType;
+        op_fingerprint: string | null;
+        status: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
+        error_code: string | null;
+      }>(
+        `SELECT org_id, zone_id, door_id, actor_admin_id, action_type, op_fingerprint, status, error_code
+         FROM lock_admin_intent_log WHERE intent_id = ? LIMIT 1`,
+        expected.intentId,
+      )
+      .toArray()[0];
+
+    if (!row) return { found: false, conflict: false };
+
+    const bindingMatches =
+      row.org_id === expected.orgId &&
+      row.zone_id === expected.zoneId &&
+      (row.door_id ?? null) === expected.doorId &&
+      row.actor_admin_id === expected.actorAdminId &&
+      row.action_type === expected.actionType &&
+      (row.status === 'CANCELLED' ||
+        row.op_fingerprint === null ||
+        row.op_fingerprint === expected.opFingerprint);
+
+    if (!bindingMatches) {
+      return { found: true, conflict: true };
+    }
+
+    return {
+      found: true,
+      conflict: false,
+      status: row.status,
+      errorCode: row.error_code,
+    };
+  }
+
+  private recordAdminIntentOutcome(input: {
+    intentId?: string;
+    orgId: string;
+    zoneId: string;
+    doorId: string | null;
+    actorAdminId: string;
+    actionType: LockAdminActionType;
+    opFingerprint: string;
+    status: 'COMMITTED' | 'REJECTED';
+    affectedDoorsCount: number;
+    errorCode?: string | null;
+    nowMs: number;
+  }): void {
+    if (!input.intentId) return;
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO lock_admin_intent_log (
+         intent_id, org_id, zone_id, door_id, actor_admin_id, action_type, op_fingerprint,
+         status, affected_doors_count, error_code, recorded_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.intentId,
+      input.orgId,
+      input.zoneId,
+      input.doorId,
+      input.actorAdminId,
+      input.actionType,
+      input.opFingerprint,
+      input.status,
+      input.affectedDoorsCount,
+      input.errorCode ?? null,
+      input.nowMs,
+    );
+  }
+
   async syncRegisteredDoor(input: {
     orgId: string;
     zoneId: string;
@@ -424,6 +712,8 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     offlineMode: boolean;
     zoneInLockdown: boolean;
     actorAdminId: string;
+    intentId?: string;
+    actionType?: LockAdminActionType;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; door?: LockLiveStatus }> {
     return this.ctx.blockConcurrencyWhile(async () => {
@@ -434,105 +724,161 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         return { ok: false, error: scope.error };
       }
 
+      const opFingerprint = `${input.name}|${input.registryStatus}|${input.relockTtlSec}|${input.offlineMode ? 1 : 0}|${input.zoneInLockdown ? 1 : 0}`;
       const existingRows = this.ctx.storage.sql
         .exec<LockStateRow>(
           'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
           input.doorId,
         )
         .toArray();
+      const resolvedActionType: LockAdminActionType =
+        input.actionType ??
+        (existingRows.length === 0 ? 'DOOR_REGISTERED' : 'DOOR_UPDATED');
 
-      if (existingRows.length === 0) {
-        const initialState: LockTwinState = input.zoneInLockdown
-          ? 'LOCKDOWN'
-          : input.offlineMode
-            ? 'OFFLINE'
-            : 'LOCKED';
-        this.ctx.storage.sql.exec(
-          `INSERT INTO locks_state (
-             door_id, name, registry_status, lock_state, relock_ttl_sec, offline_mode,
-             unlocked_by, unlocked_decision_id, unlocked_at, relock_at, lockdown_reason,
-             version, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, 1, ?)`,
-          input.doorId,
-          input.name,
-          input.registryStatus,
-          initialState,
-          input.relockTtlSec,
-          input.offlineMode ? 1 : 0,
-          input.zoneInLockdown ? 'Zone lockdown active' : null,
-          nowMs,
-        );
-        this.appendRingEvent({
-          doorId: input.doorId,
-          eventType: 'DOOR_REGISTERED',
-          prevState: null,
-          nextState: initialState,
-          actorId: input.actorAdminId,
-          decisionId: null,
-          reasonCode: 'door_registered',
-          occurredAt: nowMs,
+      const existingIntent = this.lookupAndValidateAdminIntent({
+        intentId: input.intentId,
+        orgId: scope.orgId,
+        zoneId: scope.zoneId,
+        doorId: input.doorId,
+        actorAdminId: input.actorAdminId,
+        actionType: resolvedActionType,
+        opFingerprint,
+      });
+      if (existingIntent.conflict) {
+        return { ok: false, error: 'intent_id_conflict' };
+      }
+      if (existingIntent.status === 'CANCELLED') {
+        return { ok: false, error: 'intent_cancelled' };
+      }
+      if (existingIntent.status === 'REJECTED') {
+        return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected' };
+      }
+      if (existingIntent.status === 'COMMITTED') {
+        if (existingRows.length > 0) {
+          return { ok: true, door: mapDoorStatus(scope.orgId, scope.zoneId, existingRows[0]) };
+        }
+      }
+
+      let needAlarmReschedule = false;
+      try {
+        this.ctx.storage.transactionSync(() => {
+          if (existingRows.length === 0) {
+            const initialState: LockTwinState = input.zoneInLockdown
+              ? 'LOCKDOWN'
+              : input.offlineMode
+                ? 'OFFLINE'
+                : 'LOCKED';
+            this.ctx.storage.sql.exec(
+              `INSERT INTO locks_state (
+                 door_id, name, registry_status, lock_state, relock_ttl_sec, offline_mode,
+                 unlocked_by, unlocked_decision_id, unlocked_at, relock_at, lockdown_reason,
+                 version, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, 1, ?)`,
+              input.doorId,
+              input.name,
+              input.registryStatus,
+              initialState,
+              input.relockTtlSec,
+              input.offlineMode ? 1 : 0,
+              input.zoneInLockdown ? 'Zone lockdown active' : null,
+              nowMs,
+            );
+            this.appendRingEvent({
+              doorId: input.doorId,
+              eventType: 'DOOR_REGISTERED',
+              prevState: null,
+              nextState: initialState,
+              actorId: input.actorAdminId,
+              decisionId: null,
+              reasonCode: 'door_registered',
+              occurredAt: nowMs,
+            });
+          } else {
+            const current = existingRows[0];
+            let nextState: LockTwinState = current.lock_state;
+            let unlockedBy = current.unlocked_by;
+            let unlockedDecisionId = current.unlocked_decision_id;
+            let unlockedAt = current.unlocked_at;
+            let relockAt = current.relock_at;
+
+            if (input.zoneInLockdown) {
+              nextState = 'LOCKDOWN';
+              unlockedBy = null;
+              unlockedDecisionId = null;
+              unlockedAt = null;
+              relockAt = null;
+            } else if (input.offlineMode && current.lock_state !== 'LOCKDOWN') {
+              nextState = 'OFFLINE';
+              unlockedBy = null;
+              unlockedDecisionId = null;
+              unlockedAt = null;
+              relockAt = null;
+            } else if (!input.offlineMode && current.lock_state === 'OFFLINE') {
+              nextState = 'LOCKED';
+            }
+
+            if (input.registryStatus === 'inactive' && nextState === 'UNLOCKED') {
+              nextState = 'LOCKED';
+              unlockedBy = null;
+              unlockedDecisionId = null;
+              unlockedAt = null;
+              relockAt = null;
+            }
+
+            const nextVer = current.version + 1;
+            this.ctx.storage.sql.exec(
+              `UPDATE locks_state
+               SET name = ?,
+                   registry_status = ?,
+                   lock_state = ?,
+                   relock_ttl_sec = ?,
+                   offline_mode = ?,
+                   unlocked_by = ?,
+                   unlocked_decision_id = ?,
+                   unlocked_at = ?,
+                   relock_at = ?,
+                   version = ?,
+                   updated_at = ?
+               WHERE door_id = ?`,
+              input.name,
+              input.registryStatus,
+              nextState,
+              input.relockTtlSec,
+              input.offlineMode ? 1 : 0,
+              unlockedBy,
+              unlockedDecisionId,
+              unlockedAt,
+              relockAt,
+              nextVer,
+              nowMs,
+              input.doorId,
+            );
+            needAlarmReschedule = true;
+          }
+
+          this.recordAdminIntentOutcome({
+            intentId: input.intentId,
+            orgId: scope.orgId,
+            zoneId: scope.zoneId,
+            doorId: input.doorId,
+            actorAdminId: input.actorAdminId,
+            actionType: resolvedActionType,
+            opFingerprint,
+            status: 'COMMITTED',
+            affectedDoorsCount: 1,
+            nowMs,
+          });
         });
-      } else {
-        const current = existingRows[0];
-        let nextState: LockTwinState = current.lock_state;
-        let unlockedBy = current.unlocked_by;
-        let unlockedDecisionId = current.unlocked_decision_id;
-        let unlockedAt = current.unlocked_at;
-        let relockAt = current.relock_at;
+      } catch {
+        return { ok: false, error: 'do_transaction_failed' };
+      }
 
-        if (input.zoneInLockdown) {
-          nextState = 'LOCKDOWN';
-          unlockedBy = null;
-          unlockedDecisionId = null;
-          unlockedAt = null;
-          relockAt = null;
-        } else if (input.offlineMode && current.lock_state !== 'LOCKDOWN') {
-          nextState = 'OFFLINE';
-          unlockedBy = null;
-          unlockedDecisionId = null;
-          unlockedAt = null;
-          relockAt = null;
-        } else if (!input.offlineMode && current.lock_state === 'OFFLINE') {
-          nextState = 'LOCKED';
+      if (needAlarmReschedule) {
+        try {
+          await this.rescheduleNextRelockAlarm();
+        } catch {
+          // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
         }
-
-        if (input.registryStatus === 'inactive' && nextState === 'UNLOCKED') {
-          nextState = 'LOCKED';
-          unlockedBy = null;
-          unlockedDecisionId = null;
-          unlockedAt = null;
-          relockAt = null;
-        }
-
-        const nextVer = current.version + 1;
-        this.ctx.storage.sql.exec(
-          `UPDATE locks_state
-           SET name = ?,
-               registry_status = ?,
-               lock_state = ?,
-               relock_ttl_sec = ?,
-               offline_mode = ?,
-               unlocked_by = ?,
-               unlocked_decision_id = ?,
-               unlocked_at = ?,
-               relock_at = ?,
-               version = ?,
-               updated_at = ?
-           WHERE door_id = ?`,
-          input.name,
-          input.registryStatus,
-          nextState,
-          input.relockTtlSec,
-          input.offlineMode ? 1 : 0,
-          unlockedBy,
-          unlockedDecisionId,
-          unlockedAt,
-          relockAt,
-          nextVer,
-          nowMs,
-          input.doorId,
-        );
-        await this.rescheduleNextRelockAlarm();
       }
 
       const row = this.ctx.storage.sql
@@ -563,9 +909,10 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error };
 
-      const relocked = this.processExpiredRelocks(nowMs);
-      if (relocked.length > 0) {
-        await this.rescheduleNextRelockAlarm();
+      try {
+        await this.recoverExpiredAndMissingAlarms(nowMs);
+      } catch {
+        // Best-effort alarm recovery on status read; processExpiredRelocks already committed
       }
 
       const rows = this.ctx.storage.sql
@@ -591,9 +938,10 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
 
-      const relocked = this.processExpiredRelocks(nowMs);
-      if (relocked.length > 0) {
-        await this.rescheduleNextRelockAlarm();
+      try {
+        await this.recoverExpiredAndMissingAlarms(nowMs);
+      } catch {
+        // Best-effort alarm recovery on status read; processExpiredRelocks already committed
       }
 
       const rows = this.ctx.storage.sql
@@ -817,55 +1165,75 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         );
       }
 
-      // Transition LOCKED -> UNLOCKED and schedule automatic relock DO alarm
+      // Transition LOCKED -> UNLOCKED: arm relock alarm BEFORE committing UNLOCKED state
       const effectiveTtl = input.relockTtlSec ?? current.relock_ttl_sec;
       const relockAtMs = nowMs + effectiveTtl * 1000;
+      const existingMin = this.getNextRelockDeadlineMs();
+      const targetAlarmMs =
+        existingMin !== null ? Math.min(existingMin, relockAtMs) : relockAtMs;
+
+      try {
+        await this.ensureAlarmArmedForDeadline(targetAlarmMs);
+      } catch {
+        return recordCmdAndReject('NONE_FAILED_SAFE', 'relock_alarm_unavailable');
+      }
+
       const nextVer = current.version + 1;
+      try {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `UPDATE locks_state
+             SET lock_state = 'UNLOCKED',
+                 unlocked_by = ?,
+                 unlocked_decision_id = ?,
+                 unlocked_at = ?,
+                 relock_at = ?,
+                 version = ?,
+                 updated_at = ?
+             WHERE door_id = ? AND lock_state = 'LOCKED'`,
+            input.employeeId,
+            input.decisionId,
+            nowMs,
+            relockAtMs,
+            nextVer,
+            nowMs,
+            input.doorId,
+          );
 
-      this.ctx.storage.sql.exec(
-        `UPDATE locks_state
-         SET lock_state = 'UNLOCKED',
-             unlocked_by = ?,
-             unlocked_decision_id = ?,
-             unlocked_at = ?,
-             relock_at = ?,
-             version = ?,
-             updated_at = ?
-         WHERE door_id = ? AND lock_state = 'LOCKED'`,
-        input.employeeId,
-        input.decisionId,
-        nowMs,
-        relockAtMs,
-        nextVer,
-        nowMs,
-        input.doorId,
-      );
+          this.ctx.storage.sql.exec(
+            `INSERT INTO lock_command_log (
+               request_id, door_id, command_type, transition, resulting_state, reason_code,
+               decision_id, request_fingerprint, command_ok, relock_at, created_at
+             ) VALUES (?, ?, 'UNLOCK', 'LOCKED_TO_UNLOCKED', 'UNLOCKED', 'authorized_unlock', ?, ?, 1, ?, ?)`,
+            input.requestId,
+            input.doorId,
+            input.decisionId,
+            cleanFingerprint,
+            relockAtMs,
+            nowMs,
+          );
 
-      this.ctx.storage.sql.exec(
-        `INSERT INTO lock_command_log (
-           request_id, door_id, command_type, transition, resulting_state, reason_code,
-           decision_id, request_fingerprint, command_ok, relock_at, created_at
-         ) VALUES (?, ?, 'UNLOCK', 'LOCKED_TO_UNLOCKED', 'UNLOCKED', 'authorized_unlock', ?, ?, 1, ?, ?)`,
-        input.requestId,
-        input.doorId,
-        input.decisionId,
-        cleanFingerprint,
-        relockAtMs,
-        nowMs,
-      );
-
-      this.appendRingEvent({
-        doorId: input.doorId,
-        eventType: 'DOOR_UNLOCKED',
-        prevState: 'LOCKED',
-        nextState: 'UNLOCKED',
-        actorId: input.employeeId,
-        decisionId: input.decisionId,
-        reasonCode: 'authorized_unlock',
-        occurredAt: nowMs,
-      });
-
-      await this.rescheduleNextRelockAlarm();
+          this.appendRingEvent({
+            doorId: input.doorId,
+            eventType: 'DOOR_UNLOCKED',
+            prevState: 'LOCKED',
+            nextState: 'UNLOCKED',
+            actorId: input.employeeId,
+            decisionId: input.decisionId,
+            reasonCode: 'authorized_unlock',
+            occurredAt: nowMs,
+          });
+        });
+      } catch {
+        return {
+          ok: false,
+          lockTransition: 'NONE_FAILED_SAFE',
+          resultingState: current.lock_state,
+          reasonCode: 'do_transaction_failed',
+          relockAt: null,
+          door: mapDoorStatus(scope.orgId, scope.zoneId, current),
+        };
+      }
 
       const updatedRow = this.ctx.storage.sql
         .exec<LockStateRow>(
@@ -1193,6 +1561,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     doorId: string;
     actorAdminId: string;
     reason: string;
+    intentId?: string;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; door?: LockLiveStatus }> {
     return this.ctx.blockConcurrencyWhile(async () => {
@@ -1201,16 +1570,68 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error };
 
+      const opFingerprint = `${input.doorId}|manual_relock`;
+      const existingIntent = this.lookupAndValidateAdminIntent({
+        intentId: input.intentId,
+        orgId: scope.orgId,
+        zoneId: scope.zoneId,
+        doorId: input.doorId,
+        actorAdminId: input.actorAdminId,
+        actionType: 'DOOR_MANUAL_LOCK',
+        opFingerprint,
+      });
+      if (existingIntent.conflict) {
+        return { ok: false, error: 'intent_id_conflict' };
+      }
+      if (existingIntent.status === 'CANCELLED') {
+        return { ok: false, error: 'intent_cancelled' };
+      }
+      if (existingIntent.status === 'REJECTED') {
+        return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected' };
+      }
+
       const rows = this.ctx.storage.sql
         .exec<LockStateRow>(
           'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
           input.doorId,
         )
         .toArray();
-      if (rows.length === 0) return { ok: false, error: 'door_not_found' };
+      if (rows.length === 0) {
+        this.recordAdminIntentOutcome({
+          intentId: input.intentId,
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          doorId: input.doorId,
+          actorAdminId: input.actorAdminId,
+          actionType: 'DOOR_MANUAL_LOCK',
+          opFingerprint,
+          status: 'REJECTED',
+          affectedDoorsCount: 0,
+          errorCode: 'door_not_found',
+          nowMs,
+        });
+        return { ok: false, error: 'door_not_found' };
+      }
 
       const cur = rows[0];
+      if (existingIntent.status === 'COMMITTED') {
+        return { ok: true, door: mapDoorStatus(scope.orgId, scope.zoneId, cur) };
+      }
+
       if (cur.lock_state === 'LOCKDOWN') {
+        this.recordAdminIntentOutcome({
+          intentId: input.intentId,
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          doorId: input.doorId,
+          actorAdminId: input.actorAdminId,
+          actionType: 'DOOR_MANUAL_LOCK',
+          opFingerprint,
+          status: 'REJECTED',
+          affectedDoorsCount: 0,
+          errorCode: 'zone_lockdown_active',
+          nowMs,
+        });
         return {
           ok: false,
           error: 'zone_lockdown_active',
@@ -1218,6 +1639,19 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         };
       }
       if (cur.lock_state === 'OFFLINE') {
+        this.recordAdminIntentOutcome({
+          intentId: input.intentId,
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          doorId: input.doorId,
+          actorAdminId: input.actorAdminId,
+          actionType: 'DOOR_MANUAL_LOCK',
+          opFingerprint,
+          status: 'REJECTED',
+          affectedDoorsCount: 0,
+          errorCode: 'door_offline',
+          nowMs,
+        });
         return {
           ok: false,
           error: 'door_offline',
@@ -1226,33 +1660,56 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       }
 
       const nextVer = cur.version + 1;
-      this.ctx.storage.sql.exec(
-        `UPDATE locks_state
-         SET lock_state = 'LOCKED',
-             unlocked_by = NULL,
-             unlocked_decision_id = NULL,
-             unlocked_at = NULL,
-             relock_at = NULL,
-             version = ?,
-             updated_at = ?
-         WHERE door_id = ?`,
-        nextVer,
-        nowMs,
-        input.doorId,
-      );
+      try {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `UPDATE locks_state
+             SET lock_state = 'LOCKED',
+                 unlocked_by = NULL,
+                 unlocked_decision_id = NULL,
+                 unlocked_at = NULL,
+                 relock_at = NULL,
+                 version = ?,
+                 updated_at = ?
+             WHERE door_id = ?`,
+            nextVer,
+            nowMs,
+            input.doorId,
+          );
 
-      this.appendRingEvent({
-        doorId: input.doorId,
-        eventType: 'DOOR_MANUAL_LOCK',
-        prevState: cur.lock_state,
-        nextState: 'LOCKED',
-        actorId: input.actorAdminId,
-        decisionId: null,
-        reasonCode: input.reason,
-        occurredAt: nowMs,
-      });
+          this.appendRingEvent({
+            doorId: input.doorId,
+            eventType: 'DOOR_MANUAL_LOCK',
+            prevState: cur.lock_state,
+            nextState: 'LOCKED',
+            actorId: input.actorAdminId,
+            decisionId: null,
+            reasonCode: input.reason,
+            occurredAt: nowMs,
+          });
 
-      await this.rescheduleNextRelockAlarm();
+          this.recordAdminIntentOutcome({
+            intentId: input.intentId,
+            orgId: scope.orgId,
+            zoneId: scope.zoneId,
+            doorId: input.doorId,
+            actorAdminId: input.actorAdminId,
+            actionType: 'DOOR_MANUAL_LOCK',
+            opFingerprint,
+            status: 'COMMITTED',
+            affectedDoorsCount: 1,
+            nowMs,
+          });
+        });
+      } catch {
+        return { ok: false, error: 'do_transaction_failed' };
+      }
+
+      try {
+        await this.rescheduleNextRelockAlarm();
+      } catch {
+        // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
+      }
 
       const updated = this.ctx.storage.sql
         .exec<LockStateRow>(
@@ -1276,6 +1733,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     zoneId: string;
     actorAdminId: string;
     reason: string;
+    intentId?: string;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; doors: LockLiveStatus[] }> {
     return this.ctx.blockConcurrencyWhile(async () => {
@@ -1284,37 +1742,90 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
 
-      this.ctx.storage.sql.exec(
-        `UPDATE locks_state
-         SET lock_state = 'LOCKDOWN',
-             unlocked_by = NULL,
-             unlocked_decision_id = NULL,
-             unlocked_at = NULL,
-             relock_at = NULL,
-             lockdown_reason = ?,
-             version = version + 1,
-             updated_at = ?`,
-        input.reason,
-        nowMs,
-      );
-
-      this.appendRingEvent({
+      const opFingerprint = 'zone_lockdown';
+      const existingIntent = this.lookupAndValidateAdminIntent({
+        intentId: input.intentId,
+        orgId: scope.orgId,
+        zoneId: scope.zoneId,
         doorId: null,
-        eventType: 'ZONE_LOCKDOWN_ACTIVATED',
-        prevState: null,
-        nextState: 'LOCKDOWN',
-        actorId: input.actorAdminId,
-        decisionId: null,
-        reasonCode: input.reason,
-        occurredAt: nowMs,
+        actorAdminId: input.actorAdminId,
+        actionType: 'ZONE_LOCKDOWN_ACTIVATED',
+        opFingerprint,
       });
+      if (existingIntent.conflict) {
+        return { ok: false, error: 'intent_id_conflict', doors: [] };
+      }
+      if (existingIntent.status === 'CANCELLED') {
+        return { ok: false, error: 'intent_cancelled', doors: [] };
+      }
+      if (existingIntent.status === 'REJECTED') {
+        return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected', doors: [] };
+      }
+      if (existingIntent.status === 'COMMITTED') {
+        const curRows = this.ctx.storage.sql
+          .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+          .toArray();
+        return {
+          ok: true,
+          doors: curRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
+        };
+      }
 
-      await this.rescheduleNextRelockAlarm();
+      let doors: LockLiveStatus[] = [];
+      try {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `UPDATE locks_state
+             SET lock_state = 'LOCKDOWN',
+                 unlocked_by = NULL,
+                 unlocked_decision_id = NULL,
+                 unlocked_at = NULL,
+                 relock_at = NULL,
+                 lockdown_reason = ?,
+                 version = version + 1,
+                 updated_at = ?`,
+            input.reason,
+            nowMs,
+          );
 
-      const rows = this.ctx.storage.sql
-        .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
-        .toArray();
-      const doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+          this.appendRingEvent({
+            doorId: null,
+            eventType: 'ZONE_LOCKDOWN_ACTIVATED',
+            prevState: null,
+            nextState: 'LOCKDOWN',
+            actorId: input.actorAdminId,
+            decisionId: null,
+            reasonCode: input.reason,
+            occurredAt: nowMs,
+          });
+
+          const rows = this.ctx.storage.sql
+            .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+            .toArray();
+          doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+
+          this.recordAdminIntentOutcome({
+            intentId: input.intentId,
+            orgId: scope.orgId,
+            zoneId: scope.zoneId,
+            doorId: null,
+            actorAdminId: input.actorAdminId,
+            actionType: 'ZONE_LOCKDOWN_ACTIVATED',
+            opFingerprint,
+            status: 'COMMITTED',
+            affectedDoorsCount: doors.length,
+            nowMs,
+          });
+        });
+      } catch {
+        return { ok: false, error: 'do_transaction_failed', doors: [] };
+      }
+
+      try {
+        await this.rescheduleNextRelockAlarm();
+      } catch {
+        // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
+      }
 
       this.broadcastTelemetry({
         type: 'zone_lockdown',
@@ -1336,6 +1847,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     zoneId: string;
     actorAdminId: string;
     reason: string;
+    intentId?: string;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; doors: LockLiveStatus[] }> {
     return this.ctx.blockConcurrencyWhile(async () => {
@@ -1344,31 +1856,86 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
 
-      this.ctx.storage.sql.exec(
-        `UPDATE locks_state
-         SET lock_state = CASE WHEN offline_mode = 1 THEN 'OFFLINE' ELSE 'LOCKED' END,
-             lockdown_reason = NULL,
-             version = version + 1,
-             updated_at = ?
-         WHERE lock_state = 'LOCKDOWN'`,
-        nowMs,
-      );
-
-      this.appendRingEvent({
+      const opFingerprint = 'zone_release';
+      const existingIntent = this.lookupAndValidateAdminIntent({
+        intentId: input.intentId,
+        orgId: scope.orgId,
+        zoneId: scope.zoneId,
         doorId: null,
-        eventType: 'ZONE_LOCKDOWN_RELEASED',
-        prevState: 'LOCKDOWN',
-        nextState: 'LOCKED',
-        actorId: input.actorAdminId,
-        decisionId: null,
-        reasonCode: input.reason,
-        occurredAt: nowMs,
+        actorAdminId: input.actorAdminId,
+        actionType: 'ZONE_LOCKDOWN_RELEASED',
+        opFingerprint,
       });
+      if (existingIntent.conflict) {
+        return { ok: false, error: 'intent_id_conflict', doors: [] };
+      }
+      if (existingIntent.status === 'CANCELLED') {
+        return { ok: false, error: 'intent_cancelled', doors: [] };
+      }
+      if (existingIntent.status === 'REJECTED') {
+        return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected', doors: [] };
+      }
+      if (existingIntent.status === 'COMMITTED') {
+        const curRows = this.ctx.storage.sql
+          .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+          .toArray();
+        return {
+          ok: true,
+          doors: curRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
+        };
+      }
 
-      const rows = this.ctx.storage.sql
-        .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
-        .toArray();
-      const doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+      let doors: LockLiveStatus[] = [];
+      try {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `UPDATE locks_state
+             SET lock_state = CASE WHEN offline_mode = 1 THEN 'OFFLINE' ELSE 'LOCKED' END,
+                 lockdown_reason = NULL,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE lock_state = 'LOCKDOWN'`,
+            nowMs,
+          );
+
+          this.appendRingEvent({
+            doorId: null,
+            eventType: 'ZONE_LOCKDOWN_RELEASED',
+            prevState: 'LOCKDOWN',
+            nextState: 'LOCKED',
+            actorId: input.actorAdminId,
+            decisionId: null,
+            reasonCode: input.reason,
+            occurredAt: nowMs,
+          });
+
+          const rows = this.ctx.storage.sql
+            .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+            .toArray();
+          doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+
+          this.recordAdminIntentOutcome({
+            intentId: input.intentId,
+            orgId: scope.orgId,
+            zoneId: scope.zoneId,
+            doorId: null,
+            actorAdminId: input.actorAdminId,
+            actionType: 'ZONE_LOCKDOWN_RELEASED',
+            opFingerprint,
+            status: 'COMMITTED',
+            affectedDoorsCount: doors.length,
+            nowMs,
+          });
+        });
+      } catch {
+        return { ok: false, error: 'do_transaction_failed', doors: [] };
+      }
+
+      try {
+        await this.rescheduleNextRelockAlarm();
+      } catch {
+        // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
+      }
 
       this.broadcastTelemetry({
         type: 'zone_lockdown_released',
@@ -1427,8 +1994,10 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     await this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
       const nowMs = Date.now();
-      this.processExpiredRelocks(nowMs);
-      await this.rescheduleNextRelockAlarm();
+      this.ctx.storage.transactionSync(() => {
+        this.processExpiredRelocks(nowMs);
+      });
+      await this.rescheduleNextRelockAlarm(nowMs);
     });
   }
 

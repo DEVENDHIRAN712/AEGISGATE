@@ -45,7 +45,10 @@ export async function verifySignedDeviceRequest(
   request: Request,
   env: Env,
   orgId: string,
-  options: { nowMs?: number } = {},
+  options: {
+    nowMs?: number;
+    onVerifiedDeviceProof?: (ctx: { deviceId: string; employeeId: string }) => void;
+  } = {},
 ): Promise<{
   device: VerifiedDeviceContext;
   rawBodyBytes: Uint8Array;
@@ -230,6 +233,11 @@ export async function verifySignedDeviceRequest(
       'Request nonce has already been used (replay rejected)',
     );
   }
+
+  options.onVerifiedDeviceProof?.({
+    deviceId: row.id,
+    employeeId: row.employee_id,
+  });
 
   // Only expose device revocation / trust / employee status after valid cryptographic proof & nonce.
   if (row.trust_status === 'revoked') {

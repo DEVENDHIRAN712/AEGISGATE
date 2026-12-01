@@ -12,6 +12,8 @@ import migration0009 from '../../migrations/0009_security_batch_a.sql?raw';
 import migration0010 from '../../migrations/0010_smart_locks_simulation.sql?raw';
 import migration0011 from '../../migrations/0011_lock_request_idempotency.sql?raw';
 import migration0012 from '../../migrations/0012_lock_request_fencing.sql?raw';
+import migration0013 from '../../migrations/0013_batch_e1_admin_audit.sql?raw';
+import migration0014 from '../../migrations/0014_batch_e1_registry_sync.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type {
   DeviceRecord,
@@ -390,6 +392,8 @@ describe('Phase 8 Security Remediation Batch D: Door Access Safety & Idempotency
     await applySqlScript(typedEnv.DB, migration0010);
     await applySqlScript(typedEnv.DB, migration0011);
     await applySqlScript(typedEnv.DB, migration0012);
+    await applySqlScript(typedEnv.DB, migration0013);
+    await applySqlScript(typedEnv.DB, migration0014);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('batchd-key-1');
 

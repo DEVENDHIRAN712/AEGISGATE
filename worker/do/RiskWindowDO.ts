@@ -30,6 +30,13 @@ export type DoScopeCheckResult =
   | { ok: true }
   | { ok: false; error: string };
 
+export interface PreProofRateLimitResult {
+  allowed: boolean;
+  count: number;
+  retryAfterSec: number;
+  error?: string;
+}
+
 const SHORT_WINDOW_MS = 5 * 60 * 1000; // 5 min for failures & request frequency
 const LONG_WINDOW_MS = 15 * 60 * 1000; // 15 min for multi-zone / multi-device activity
 
@@ -76,6 +83,13 @@ export class RiskWindowDO extends DurableObject<Env> {
         ON risk_events(org_id, employee_id, occurred_at);
       CREATE INDEX IF NOT EXISTS idx_risk_events_exp
         ON risk_events(expires_at);
+
+      CREATE TABLE IF NOT EXISTS preproof_denials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        occurred_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_preproof_denials_time
+        ON preproof_denials(occurred_at);
     `);
     this.initialized = true;
   }
@@ -407,6 +421,67 @@ export class RiskWindowDO extends DurableObject<Env> {
     );
 
     return { deduplicated: false };
+  }
+
+  /**
+   * Sliding-window rate limiter for pre-proof authentication failures
+   * (e.g., invalid/missing ECDSA signatures or unknown device IDs) to prevent
+   * D1 `security_events` write flooding.
+   */
+  async recordPreProofDenialRateLimit(input: {
+    orgId: string;
+    actorId: string;
+    nowMs?: number;
+    windowMs?: number;
+    maxAttempts?: number;
+  }): Promise<PreProofRateLimitResult> {
+    this.ensureSchema();
+    const nowMs = input.nowMs ?? Date.now();
+    const windowMs = Math.max(1_000, Math.floor(input.windowMs ?? 60_000));
+    const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? 10));
+
+    const scopeCheck = this.verifyBoundScope('risk', input.orgId, input.actorId, nowMs);
+    if (!scopeCheck.ok) {
+      return {
+        allowed: false,
+        count: maxAttempts,
+        retryAfterSec: Math.ceil(windowMs / 1000),
+        error: scopeCheck.error,
+      };
+    }
+
+    const cutoff = nowMs - windowMs;
+    this.ctx.storage.sql.exec('DELETE FROM preproof_denials WHERE occurred_at < ?', cutoff);
+
+    const rows = this.ctx.storage.sql
+      .exec<{ cnt: number; oldest: number | null }>(
+        'SELECT COUNT(*) AS cnt, MIN(occurred_at) AS oldest FROM preproof_denials',
+      )
+      .toArray();
+    const currentCount = Number(rows[0]?.cnt ?? 0);
+    const oldest = rows[0]?.oldest !== null && rows[0]?.oldest !== undefined
+      ? Number(rows[0].oldest)
+      : nowMs;
+
+    if (currentCount >= maxAttempts) {
+      const retryAfterMs = Math.max(1_000, oldest + windowMs - nowMs);
+      return {
+        allowed: false,
+        count: currentCount,
+        retryAfterSec: Math.ceil(retryAfterMs / 1000),
+      };
+    }
+
+    this.ctx.storage.sql.exec(
+      'INSERT INTO preproof_denials (occurred_at) VALUES (?)',
+      nowMs,
+    );
+
+    return {
+      allowed: true,
+      count: currentCount + 1,
+      retryAfterSec: 0,
+    };
   }
 
   override async fetch(): Promise<Response> {

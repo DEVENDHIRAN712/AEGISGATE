@@ -32,6 +32,7 @@ export interface SmartLockDbRow {
   do_instance_key: string;
   relock_ttl_sec: number;
   status: SmartLockRegistryStatus;
+  sync_status?: 'PENDING_SYNC' | 'SYNCED' | 'FAILED';
   offline_mode: number;
   created_by: string;
   updated_by: string;
@@ -155,6 +156,485 @@ export async function recordLockAdminAction(
   return id;
 }
 
+export function sanitizeUntrustedHeader(
+  raw: string | null,
+  maxLength = 64,
+): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+    .slice(0, maxLength);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export interface AdminActionIntentParams {
+  intentId: string;
+  orgId: string;
+  actorAdminId: string;
+  zoneId: string;
+  doorId?: string | null;
+  actionType: LockAdminActionType;
+  reason: string;
+  payloadJson?: string | null;
+  nowSec: number;
+}
+
+interface AdminActionIntentDbRow {
+  id: string;
+  org_id: string;
+  actor_admin_id: string;
+  zone_id: string;
+  door_id: string | null;
+  action_type: LockAdminActionType;
+  reason: string;
+  payload_json: string | null;
+  status: 'PENDING' | 'DO_COMMITTED' | 'FAILED' | 'FINALIZED';
+  affected_doors_count: number;
+  audit_action_id: string | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export function buildInsertAdminActionIntentStmt(
+  db: D1Database,
+  params: AdminActionIntentParams,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO lock_admin_action_intents (
+         id, org_id, actor_admin_id, zone_id, door_id, action_type, reason, payload_json,
+         status, affected_doors_count, audit_action_id, last_error, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, NULL, ?, ?)`,
+    )
+    .bind(
+      params.intentId,
+      params.orgId,
+      params.actorAdminId,
+      params.zoneId,
+      params.doorId ?? null,
+      params.actionType,
+      params.reason,
+      params.payloadJson ?? null,
+      params.nowSec,
+      params.nowSec,
+    );
+}
+
+export async function createAdminActionIntent(
+  db: D1Database,
+  params: Omit<AdminActionIntentParams, 'intentId'>,
+): Promise<string> {
+  const intentId = `lint-${crypto.randomUUID()}`;
+  await buildInsertAdminActionIntentStmt(db, { ...params, intentId }).run();
+  return intentId;
+}
+
+export async function markAdminActionIntentCommitted(
+  db: D1Database,
+  params: {
+    orgId: string;
+    intentId: string;
+    affectedDoorsCount: number;
+    nowSec: number;
+    lastError?: string | null;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE lock_admin_action_intents
+       SET status = 'DO_COMMITTED',
+           affected_doors_count = ?,
+           last_error = ?,
+           updated_at = ?
+       WHERE org_id = ? AND id = ? AND status IN ('PENDING', 'DO_COMMITTED')`,
+    )
+    .bind(
+      params.affectedDoorsCount,
+      params.lastError ? params.lastError.slice(0, 256) : null,
+      params.nowSec,
+      params.orgId,
+      params.intentId,
+    )
+    .run();
+}
+
+export async function markAdminActionIntentFailed(
+  db: D1Database,
+  params: {
+    orgId: string;
+    intentId: string;
+    nowSec: number;
+    lastError?: string | null;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE lock_admin_action_intents
+       SET status = 'FAILED',
+           last_error = ?,
+           updated_at = ?
+       WHERE org_id = ? AND id = ? AND status = 'PENDING'`,
+    )
+    .bind(
+      params.lastError ? params.lastError.slice(0, 256) : null,
+      params.nowSec,
+      params.orgId,
+      params.intentId,
+    )
+    .run();
+}
+
+export async function finalizeAdminActionWithAudit(
+  db: D1Database,
+  params: {
+    orgId: string;
+    intentId: string;
+    actorAdminId: string;
+    zoneId: string;
+    doorId?: string | null;
+    actionType: LockAdminActionType;
+    reason: string;
+    affectedDoorsCount: number;
+    nowSec: number;
+    extraStatements?: D1PreparedStatement[];
+  },
+): Promise<string> {
+  const auditActionId = `lact-${params.intentId}`;
+  const statements: D1PreparedStatement[] = [
+    ...(params.extraStatements ?? []),
+    db
+      .prepare(
+        `INSERT INTO lock_admin_actions (
+           id, org_id, actor_admin_id, zone_id, door_id, action_type, reason, affected_doors_count, created_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM lock_admin_action_intents
+           WHERE id = ? AND org_id = ? AND status IN ('PENDING', 'DO_COMMITTED')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM lock_admin_actions WHERE id = ?
+         )`,
+      )
+      .bind(
+        auditActionId,
+        params.orgId,
+        params.actorAdminId,
+        params.zoneId,
+        params.doorId ?? null,
+        params.actionType,
+        params.reason,
+        params.affectedDoorsCount,
+        params.nowSec,
+        params.intentId,
+        params.orgId,
+        auditActionId,
+      ),
+    db
+      .prepare(
+        `UPDATE lock_admin_action_intents
+         SET status = 'FINALIZED',
+             affected_doors_count = ?,
+             audit_action_id = ?,
+             last_error = NULL,
+             updated_at = ?
+         WHERE org_id = ? AND id = ? AND status IN ('PENDING', 'DO_COMMITTED')`,
+      )
+      .bind(
+        params.affectedDoorsCount,
+        auditActionId,
+        params.nowSec,
+        params.orgId,
+        params.intentId,
+      ),
+  ];
+
+  const batchResults = await db.batch(statements);
+  const updateResult = batchResults[batchResults.length - 1];
+  if ((updateResult?.meta?.changes ?? 0) === 0) {
+    const current = await db
+      .prepare(
+        'SELECT status, audit_action_id FROM lock_admin_action_intents WHERE id = ? AND org_id = ? LIMIT 1',
+      )
+      .bind(params.intentId, params.orgId)
+      .first<{ status: string; audit_action_id: string | null }>();
+    if (current?.status === 'FINALIZED') {
+      return current.audit_action_id ?? auditActionId;
+    }
+    throw new HttpError(
+      409,
+      'intent_not_finalizable',
+      `Admin action intent '${params.intentId}' is in '${current?.status ?? 'MISSING'}' state and cannot be finalized`,
+    );
+  }
+  return auditActionId;
+}
+
+function buildIntentFinalizationExtraStatements(
+  db: D1Database,
+  intent: AdminActionIntentDbRow,
+): D1PreparedStatement[] {
+  const statements: D1PreparedStatement[] = [];
+  if (intent.action_type === 'ZONE_LOCKDOWN_RELEASED') {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE zones SET status = 'normal'
+           WHERE id = ? AND org_id = ? AND status = 'lockdown'`,
+        )
+        .bind(intent.zone_id, intent.org_id),
+    );
+  } else if (intent.action_type === 'DOOR_REGISTERED' && intent.door_id) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE smart_locks
+           SET status = 'active', sync_status = 'SYNCED', updated_at = ?
+           WHERE id = ? AND org_id = ?`,
+        )
+        .bind(intent.created_at, intent.door_id, intent.org_id),
+    );
+  } else if (
+    intent.action_type === 'DOOR_UPDATED' &&
+    intent.door_id &&
+    intent.payload_json
+  ) {
+    const payload = JSON.parse(intent.payload_json) as {
+      name: string;
+      description: string;
+      relockTtlSec: number;
+      offlineMode: boolean;
+      updatedBy: string;
+      updatedAt: number;
+    };
+    statements.push(
+      db
+        .prepare(
+          `UPDATE smart_locks
+           SET name = ?, description = ?, relock_ttl_sec = ?, offline_mode = ?,
+               sync_status = 'SYNCED', updated_by = ?, updated_at = ?
+           WHERE id = ? AND org_id = ?`,
+        )
+        .bind(
+          payload.name,
+          payload.description,
+          payload.relockTtlSec,
+          payload.offlineMode ? 1 : 0,
+          payload.updatedBy,
+          payload.updatedAt,
+          intent.door_id,
+          intent.org_id,
+        ),
+    );
+  } else if (
+    intent.action_type === 'DOOR_DEACTIVATED' &&
+    intent.door_id &&
+    intent.payload_json
+  ) {
+    const payload = JSON.parse(intent.payload_json) as {
+      updatedBy: string;
+      updatedAt: number;
+    };
+    statements.push(
+      db
+        .prepare(
+          `UPDATE smart_locks
+           SET status = 'inactive', sync_status = 'SYNCED', updated_by = ?, updated_at = ?
+           WHERE id = ? AND org_id = ?`,
+        )
+        .bind(payload.updatedBy, payload.updatedAt, intent.door_id, intent.org_id),
+    );
+  }
+  return statements;
+}
+
+export async function reconcilePendingAdminActionAudits(
+  env: Env,
+  orgId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  options: { includeFreshPending?: boolean } = {},
+): Promise<{ finalizedCount: number; failedCount: number }> {
+  const pendingRes = await env.DB.prepare(
+    `SELECT * FROM lock_admin_action_intents
+     WHERE org_id = ? AND status IN ('DO_COMMITTED', 'PENDING')
+     ORDER BY created_at ASC
+     LIMIT 50`,
+  )
+    .bind(orgId)
+    .all<AdminActionIntentDbRow>();
+
+  const intents = pendingRes.results ?? [];
+  let finalizedCount = 0;
+  let failedCount = 0;
+  const nowMs = nowSec * 1000;
+
+  for (const intent of intents) {
+    if (intent.status === 'DO_COMMITTED') {
+      const extraStatements = buildIntentFinalizationExtraStatements(
+        env.DB,
+        intent,
+      );
+      await finalizeAdminActionWithAudit(env.DB, {
+        orgId: intent.org_id,
+        intentId: intent.id,
+        actorAdminId: intent.actor_admin_id,
+        zoneId: intent.zone_id,
+        doorId: intent.door_id,
+        actionType: intent.action_type,
+        reason: intent.reason,
+        affectedDoorsCount: intent.affected_doors_count,
+        nowSec: intent.created_at,
+        extraStatements,
+      });
+      finalizedCount += 1;
+      continue;
+    }
+
+    // PENDING intent: skip fresh in-flight intents unless explicitly requested
+    if (!options.includeFreshPending && nowSec - intent.updated_at < 10) {
+      continue;
+    }
+
+    const stub = getLockCoordinatorStub(env, intent.org_id, intent.zone_id);
+    try {
+      const outcomeRes = await stub.getAdminIntentOutcome({
+        orgId: intent.org_id,
+        zoneId: intent.zone_id,
+        intentId: intent.id,
+        nowMs,
+      });
+
+      if (!outcomeRes.ok) {
+        // DO failed tenant/scope validation or cannot establish outcome: fail closed, leave PENDING
+        continue;
+      }
+
+      if (outcomeRes.found) {
+        const metadataMatches =
+          outcomeRes.actionType === intent.action_type &&
+          outcomeRes.actorAdminId === intent.actor_admin_id &&
+          (intent.door_id === null || outcomeRes.doorId === intent.door_id);
+
+        if (!metadataMatches) {
+          await markAdminActionIntentFailed(env.DB, {
+            orgId: intent.org_id,
+            intentId: intent.id,
+            nowSec,
+            lastError: 'reconciled_intent_metadata_mismatch',
+          });
+          if (intent.action_type === 'DOOR_REGISTERED' && intent.door_id) {
+            await env.DB.prepare(
+              `UPDATE smart_locks SET status = 'inactive', sync_status = 'FAILED'
+               WHERE id = ? AND org_id = ? AND sync_status = 'PENDING_SYNC'`,
+            )
+              .bind(intent.door_id, intent.org_id)
+              .run();
+          }
+          failedCount += 1;
+          continue;
+        }
+
+        if (outcomeRes.status === 'COMMITTED') {
+          const extraStatements = buildIntentFinalizationExtraStatements(
+            env.DB,
+            intent,
+          );
+          await finalizeAdminActionWithAudit(env.DB, {
+            orgId: intent.org_id,
+            intentId: intent.id,
+            actorAdminId: intent.actor_admin_id,
+            zoneId: intent.zone_id,
+            doorId: intent.door_id,
+            actionType: intent.action_type,
+            reason: intent.reason,
+            affectedDoorsCount: outcomeRes.affectedDoorsCount ?? 1,
+            nowSec: intent.created_at,
+            extraStatements,
+          });
+          finalizedCount += 1;
+        } else {
+          // REJECTED or CANCELLED in DO
+          await markAdminActionIntentFailed(env.DB, {
+            orgId: intent.org_id,
+            intentId: intent.id,
+            nowSec,
+            lastError:
+              outcomeRes.errorCode ??
+              `reconciled_${(outcomeRes.status ?? 'failed').toLowerCase()}`,
+          });
+          if (intent.action_type === 'DOOR_REGISTERED' && intent.door_id) {
+            await env.DB.prepare(
+              `UPDATE smart_locks SET status = 'inactive', sync_status = 'FAILED'
+               WHERE id = ? AND org_id = ? AND sync_status = 'PENDING_SYNC'`,
+            )
+              .bind(intent.door_id, intent.org_id)
+              .run();
+          }
+          failedCount += 1;
+        }
+        continue;
+      }
+
+      // Intent not found in DO yet: if stale >= 30s, fence/cancel it in DO before marking FAILED
+      if (nowSec - intent.updated_at >= 30) {
+        const cancelRes = await stub.cancelAdminIntent({
+          orgId: intent.org_id,
+          zoneId: intent.zone_id,
+          intentId: intent.id,
+          actorAdminId: intent.actor_admin_id,
+          actionType: intent.action_type,
+          doorId: intent.door_id,
+          nowMs,
+        });
+        if (!cancelRes.ok) {
+          continue;
+        }
+        if (cancelRes.outcome === 'COMMITTED') {
+          const extraStatements = buildIntentFinalizationExtraStatements(
+            env.DB,
+            intent,
+          );
+          await finalizeAdminActionWithAudit(env.DB, {
+            orgId: intent.org_id,
+            intentId: intent.id,
+            actorAdminId: intent.actor_admin_id,
+            zoneId: intent.zone_id,
+            doorId: intent.door_id,
+            actionType: intent.action_type,
+            reason: intent.reason,
+            affectedDoorsCount: cancelRes.affectedDoorsCount ?? 1,
+            nowSec: intent.created_at,
+            extraStatements,
+          });
+          finalizedCount += 1;
+        } else {
+          await markAdminActionIntentFailed(env.DB, {
+            orgId: intent.org_id,
+            intentId: intent.id,
+            nowSec,
+            lastError: cancelRes.errorCode ?? 'reconciled_cancelled_in_do',
+          });
+          if (intent.action_type === 'DOOR_REGISTERED' && intent.door_id) {
+            await env.DB.prepare(
+              `UPDATE smart_locks SET status = 'inactive', sync_status = 'FAILED'
+               WHERE id = ? AND org_id = ? AND sync_status = 'PENDING_SYNC'`,
+            )
+              .bind(intent.door_id, intent.org_id)
+              .run();
+          }
+          failedCount += 1;
+        }
+      }
+    } catch {
+      // DO unavailable during background reconciliation; leave intent intact for next pass
+    }
+  }
+
+  return { finalizedCount, failedCount };
+}
+
 const STALE_RESERVED_THRESHOLD_SEC = 30;
 
 interface LockAccessRequestDbRow {
@@ -274,6 +754,7 @@ export async function syncDoorToCoordinator(
   zoneStatus: ZoneStatus,
   actorAdminId: string,
   nowMs: number,
+  intent?: { intentId: string; actionType: LockAdminActionType },
 ): Promise<LockLiveStatus> {
   const stub = getLockCoordinatorStub(env, door.org_id, door.zone_id);
   const res = await stub.syncRegisteredDoor({
@@ -286,12 +767,18 @@ export async function syncDoorToCoordinator(
     offlineMode: door.offline_mode === 1,
     zoneInLockdown: zoneStatus === 'lockdown',
     actorAdminId,
+    intentId: intent?.intentId,
+    actionType: intent?.actionType,
     nowMs,
   });
   if (!res.ok || !res.door) {
     throw new HttpError(
-      500,
-      'lock_coordinator_error',
+      res.error === 'intent_cancelled' || res.error === 'intent_id_conflict' ? 409 : 500,
+      res.error === 'intent_cancelled'
+        ? 'intent_cancelled'
+        : res.error === 'intent_id_conflict'
+          ? 'intent_id_conflict'
+          : 'lock_coordinator_error',
       `Failed to synchronize door with LockCoordinatorDO (${res.error ?? 'unknown'})`,
     );
   }
@@ -323,25 +810,33 @@ export async function fetchDoorWithLiveStatus(
     .bind(row.zone_id, orgId)
     .first<{ status: ZoneStatus }>();
 
+  const syncStatus = row.sync_status ?? 'SYNCED';
   let liveStatus: LockLiveStatus;
-  try {
-    const stub = getLockCoordinatorStub(env, orgId, row.zone_id);
-    const res = await stub.getDoorStatus(orgId, row.zone_id, row.id, nowMs);
-    if (res.ok && res.door) {
-      liveStatus = res.door;
-    } else if (res.error === 'door_not_initialized_in_do') {
-      liveStatus = await syncDoorToCoordinator(
-        env,
-        row,
-        zone?.status ?? 'normal',
-        row.updated_by,
-        nowMs,
-      );
-    } else {
-      liveStatus = defaultFailSafeStatus(row, zone?.status);
+  if (syncStatus !== 'SYNCED') {
+    // Unsynced / failed / pending registrations must never auto-initialize the DO on GET
+    liveStatus = {
+      ...defaultFailSafeStatus(row, zone?.status),
+      lockState: zone?.status === 'lockdown' ? 'LOCKDOWN' : 'OFFLINE',
+    };
+  } else {
+    try {
+      const stub = getLockCoordinatorStub(env, orgId, row.zone_id);
+      const res = await stub.getDoorStatus(orgId, row.zone_id, row.id, nowMs);
+      if (res.ok && res.door) {
+        liveStatus = res.door;
+      } else {
+        // Fail-safe OFFLINE when DO record is missing/uninitialized; GET never mutates DO state
+        liveStatus = {
+          ...defaultFailSafeStatus(row, zone?.status),
+          lockState: zone?.status === 'lockdown' ? 'LOCKDOWN' : 'OFFLINE',
+        };
+      }
+    } catch {
+      liveStatus = {
+        ...defaultFailSafeStatus(row, zone?.status),
+        lockState: zone?.status === 'lockdown' ? 'LOCKDOWN' : 'OFFLINE',
+      };
     }
-  } catch {
-    liveStatus = defaultFailSafeStatus(row, zone?.status);
   }
 
   return { door: mapSmartLockRow(row), liveStatus };
@@ -909,10 +1404,14 @@ export async function executeZeroTrustDoorAccess(params: {
       params.request,
       params.env,
       params.orgId,
-      { nowMs },
+      {
+        nowMs,
+        onVerifiedDeviceProof: ({ deviceId, employeeId }) => {
+          verifiedDeviceId = deviceId;
+          verifiedEmployeeId = employeeId;
+        },
+      },
     );
-    verifiedEmployeeId = device.employeeId;
-    verifiedDeviceId = device.deviceId;
 
     let bodyObj: Record<string, unknown>;
     try {
@@ -1486,8 +1985,8 @@ export async function executeZeroTrustDoorAccess(params: {
       );
     }
 
-    // Exact PDP ALLOW verified -> check door active status
-    if (doorRow.status !== 'active') {
+    // Exact PDP ALLOW verified -> check door active & synchronized status
+    if (doorRow.status !== 'active' || (doorRow.sync_status ?? 'SYNCED') !== 'SYNCED') {
       return finalizeAccessRequestOutcome(
         params.env.DB,
         {
@@ -1694,27 +2193,11 @@ export async function executeZeroTrustDoorAccess(params: {
       const decisionId = `dec-${crypto.randomUUID()}`;
       const internalReason = err.internalCode ?? err.code;
       const internalDetail = err.internalDetail ?? err.message;
-      const headerDeviceId =
-        verifiedDeviceId ?? params.request.headers.get('X-Device-Id')?.trim() ?? null;
-
-      try {
-        await recordSecurityEvent(params.env.DB, {
-          orgId: params.orgId,
-          actorAdminId: params.actorAdminId,
-          employeeId: verifiedEmployeeId,
-          deviceId: headerDeviceId,
-          zoneId: doorRow.zone_id,
-          eventType: 'lock_access_pep_denial',
-          severity: classifySecurityEventSeverity(internalReason),
-          reasonCode: internalReason,
-          detail: internalDetail,
-          decisionId,
-          createdAtSec: nowSec,
-        });
-      } catch {
-        // Ignore audit write failure during denial
-      }
-
+      const sanitizedClaimedDeviceId = sanitizeUntrustedHeader(
+        params.request.headers.get('X-Device-Id'),
+        64,
+      );
+      const isVerifiedProof = verifiedDeviceId !== null;
       const currentState: LockTwinState =
         zoneRow?.status === 'lockdown'
           ? 'LOCKDOWN'
@@ -1722,30 +2205,118 @@ export async function executeZeroTrustDoorAccess(params: {
             ? 'OFFLINE'
             : 'LOCKED';
 
+      if (!isVerifiedProof) {
+        // P8-5: Rate-limit unauthenticated / pre-proof failures per (orgId, actorAdminId)
+        // in RiskWindowDO to prevent D1 security_events write flooding.
+        const rlActorId = params.actorAdminId || 'anonymous';
+        try {
+          const rlId = params.env.RISK_WINDOW.idFromName(
+            `ratelimit:${params.orgId}:${rlActorId}`,
+          );
+          const rlStub = params.env.RISK_WINDOW.get(rlId);
+          const rlRes = await rlStub.recordPreProofDenialRateLimit({
+            orgId: params.orgId,
+            actorId: rlActorId,
+            nowMs,
+            windowMs: 60_000,
+            maxAttempts: 10,
+          });
+          if (!rlRes.allowed) {
+            return {
+              status: 429,
+              body: {
+                requestId,
+                decisionId,
+                decision: 'DENY',
+                orgId: params.orgId,
+                doorId: doorRow.id,
+                zoneId: doorRow.zone_id,
+                doorState: 'UNKNOWN',
+                lockTransition: 'NONE_DENIED',
+                relockAt: null,
+                reasonCode: 'rate_limit_exceeded',
+                recordedAt: nowSec,
+              },
+            };
+          }
+        } catch {
+          // P8-5: Fail closed when RiskWindowDO is unavailable so pre-proof failures
+          // cannot bypass rate limiting and flood D1 security_events.
+          return {
+            status: 503,
+            body: {
+              requestId,
+              decisionId,
+              decision: 'DENY',
+              orgId: params.orgId,
+              doorId: doorRow.id,
+              zoneId: doorRow.zone_id,
+              doorState: 'UNKNOWN',
+              lockTransition: 'NONE_DENIED',
+              relockAt: null,
+              reasonCode: 'rate_limit_unavailable',
+              recordedAt: nowSec,
+            },
+          };
+        }
+      }
+
+      const eventDetail = isVerifiedProof
+        ? internalDetail
+        : `${internalDetail}${
+            sanitizedClaimedDeviceId
+              ? ` [claimed_device_id=${sanitizedClaimedDeviceId}]`
+              : ''
+          }`;
+
       try {
-        const conflictCheck = await params.env.DB.prepare(
-          'SELECT id FROM lock_access_history WHERE org_id = ? AND request_id = ? LIMIT 1',
-        )
-          .bind(params.orgId, requestId)
-          .first<{ id: string }>();
-        const auditRequestId = conflictCheck ? `pep-${decisionId}` : requestId;
-        await recordLockHistoryRowStrict(params.env.DB, {
+        await recordSecurityEvent(params.env.DB, {
           orgId: params.orgId,
-          requestId: auditRequestId,
-          decisionId,
           actorAdminId: params.actorAdminId,
-          employeeId: verifiedEmployeeId,
-          deviceId: headerDeviceId,
-          doorId: doorRow.id,
+          employeeId: isVerifiedProof ? verifiedEmployeeId : null,
+          // P8-5: Never store unverified X-Device-Id in indexed device_id columns
+          deviceId: isVerifiedProof ? verifiedDeviceId : null,
           zoneId: doorRow.zone_id,
-          accessDecision: 'DENY',
-          lockTransition: 'NONE_DENIED',
-          resultingState: currentState,
+          eventType: 'lock_access_pep_denial',
+          severity: classifySecurityEventSeverity(internalReason),
           reasonCode: internalReason,
-          recordedAtSec: nowSec,
+          detail: eventDetail,
+          decisionId,
+          createdAtSec: nowSec,
         });
       } catch {
-        // Never mask AuthError if audit insert fails
+        // Ignore audit write failure during denial
+      }
+
+      // P8-5: Only record lock_access_history for cryptographically verified devices
+      // (e.g., valid ECDSA signature from a revoked/untrusted device or zone mismatch).
+      // Pre-proof failures stay in security_events only to prevent history flooding.
+      if (isVerifiedProof) {
+        try {
+          const conflictCheck = await params.env.DB.prepare(
+            'SELECT id FROM lock_access_history WHERE org_id = ? AND request_id = ? LIMIT 1',
+          )
+            .bind(params.orgId, requestId)
+            .first<{ id: string }>();
+          const auditRequestId = conflictCheck ? `pep-${decisionId}` : requestId;
+          await recordLockHistoryRowStrict(params.env.DB, {
+            orgId: params.orgId,
+            requestId: auditRequestId,
+            decisionId,
+            actorAdminId: params.actorAdminId,
+            employeeId: verifiedEmployeeId,
+            deviceId: verifiedDeviceId,
+            doorId: doorRow.id,
+            zoneId: doorRow.zone_id,
+            accessDecision: 'DENY',
+            lockTransition: 'NONE_DENIED',
+            resultingState: currentState,
+            reasonCode: internalReason,
+            recordedAtSec: nowSec,
+          });
+        } catch {
+          // Never mask AuthError if audit insert fails
+        }
       }
 
       const externalCode = err.status === 401 ? err.code : 'access_denied';
