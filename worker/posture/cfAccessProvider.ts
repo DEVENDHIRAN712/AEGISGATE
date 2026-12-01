@@ -80,15 +80,48 @@ function extractAccessTokenFromRequest(request: Request): string | null {
   return null;
 }
 
-function parseRuleTimestamp(rawTs: unknown, fallbackSec: number): number {
+const MAX_POSTURE_CLOCK_SKEW_SEC = 60;
+
+const CF_RULE_TYPE_TO_CHECK: Record<string, PostureCheckType> = {
+  warp: 'warp_connected',
+  disk_encryption: 'disk_encryption',
+  firewall: 'firewall',
+  os_version: 'os_compliance',
+  os_compliance: 'os_compliance',
+};
+
+function parseRuleTimestampStrict(rawTs: unknown, nowSec: number): number {
   if (typeof rawTs !== 'string' || !rawTs.trim()) {
-    return fallbackSec;
+    throw new AuthError(
+      403,
+      'posture_invalid_timestamp',
+      'Cloudflare Access posture rule is missing a timestamp',
+    );
   }
-  const ms = Date.parse(rawTs);
+  const ms = Date.parse(rawTs.trim());
   if (!Number.isFinite(ms)) {
-    return fallbackSec;
+    throw new AuthError(
+      403,
+      'posture_invalid_timestamp',
+      'Cloudflare Access posture rule contains a malformed timestamp',
+    );
   }
-  return Math.floor(ms / 1000);
+  const tsSec = Math.floor(ms / 1000);
+  if (tsSec < 0) {
+    throw new AuthError(
+      403,
+      'posture_invalid_timestamp',
+      'Cloudflare Access posture rule timestamp is invalid',
+    );
+  }
+  if (tsSec > nowSec + MAX_POSTURE_CLOCK_SKEW_SEC) {
+    throw new AuthError(
+      403,
+      'posture_future_timestamp',
+      'Cloudflare Access posture rule timestamp exceeds allowed 60s future skew',
+    );
+  }
+  return tsSec;
 }
 
 function evaluateCfRuleGroup(
@@ -98,6 +131,9 @@ function evaluateCfRuleGroup(
   extraBoolean?: boolean,
 ): PostureCheckObservation {
   if (extraBoolean === false) {
+    for (const rule of rules) {
+      parseRuleTimestampStrict(rule.timestamp, nowSec);
+    }
     return {
       checkType,
       result: 'FAIL',
@@ -128,11 +164,11 @@ function evaluateCfRuleGroup(
 
   let anyFail = false;
   let allPass = true;
-  let oldestObservedAt = nowSec;
+  let oldestObservedAt = Number.POSITIVE_INFINITY;
   const names: string[] = [];
 
   for (const rule of rules) {
-    const ruleTs = parseRuleTimestamp(rule.timestamp, nowSec);
+    const ruleTs = parseRuleTimestampStrict(rule.timestamp, nowSec);
     if (ruleTs < oldestObservedAt) {
       oldestObservedAt = ruleTs;
     }
@@ -317,10 +353,38 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       }
     }
 
-    const rulesList =
-      payload.devicePosture && typeof payload.devicePosture === 'object'
-        ? Object.values(payload.devicePosture)
-        : [];
+    if (
+      payload.devicePosture !== undefined &&
+      (typeof payload.devicePosture !== 'object' ||
+        payload.devicePosture === null ||
+        Array.isArray(payload.devicePosture))
+    ) {
+      throw new AuthError(
+        403,
+        'posture_provider_invalid_response',
+        'Invalid Cloudflare Access devicePosture structure',
+      );
+    }
+
+    const rulesList = payload.devicePosture
+      ? Object.values(payload.devicePosture)
+      : [];
+
+    const seenRuleCheckTypes = new Set<PostureCheckType>();
+    for (const r of rulesList) {
+      if (!r || typeof r.type !== 'string') continue;
+      const mappedType = CF_RULE_TYPE_TO_CHECK[r.type];
+      if (!mappedType) continue;
+      if (seenRuleCheckTypes.has(mappedType)) {
+        throw new AuthError(
+          403,
+          'posture_duplicate_check_type',
+          `Duplicate Cloudflare Access posture check type '${mappedType}'`,
+        );
+      }
+      seenRuleCheckTypes.add(mappedType);
+      parseRuleTimestampStrict(r.timestamp, nowSec);
+    }
 
     const byType = (types: string[]) =>
       rulesList.filter(

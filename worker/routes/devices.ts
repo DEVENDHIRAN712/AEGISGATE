@@ -11,12 +11,8 @@ import type {
 import type { EmployeeStatus } from '../../shared/types/rbac';
 import { authorize } from '../auth/authorize';
 import { verifyCloudflareAccessJwt } from '../auth/cfAccess';
-import { requireActiveOrganization } from '../auth/identity';
 import { AuthError, encodeBytesToBase64Url } from '../auth/jwt';
-import {
-  authenticateRequest,
-  type AuthMiddlewareOptions,
-} from '../auth/middleware';
+import type { AuthMiddlewareOptions } from '../auth/middleware';
 import {
   buildEnrollmentChallengePayload,
   computePublicKeyFingerprint,
@@ -27,9 +23,14 @@ import {
 import { verifySignedDeviceRequest } from '../devices/requestAuth';
 import type { Env } from '../env';
 import {
+  classifySecurityEventSeverity,
+  recordSecurityEvent,
+} from '../security/events';
+import {
   HttpError,
   optionalString,
   parseJsonBody,
+  readBoundedBodyText,
   requireNonEmptyString,
 } from '../utils/http';
 
@@ -560,7 +561,7 @@ export async function handleRevokeDevice(
 
   let reason = 'Revoked by administrator';
   try {
-    const rawText = await request.text();
+    const rawText = await readBoundedBodyText(request);
     if (rawText.trim()) {
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       reason = optionalString(parsed, 'reason', 200) ?? reason;
@@ -602,15 +603,45 @@ export async function handleVerifySignedDeviceRequest(
   env: Env,
   authOptions?: AuthMiddlewareOptions,
 ): Promise<Response> {
-  const adminContext = await authenticateRequest(request, env, authOptions);
-  const organization = requireActiveOrganization(adminContext);
-
-  const { device } = await verifySignedDeviceRequest(
+  const { adminContext, organization } = await authorize(
     request,
     env,
-    organization.id,
-    { nowMs: authOptions?.nowMs },
+    'access:evaluate',
+    authOptions,
   );
+  const nowMs = authOptions?.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  let device;
+  try {
+    const verified = await verifySignedDeviceRequest(
+      request,
+      env,
+      organization.id,
+      { nowMs },
+    );
+    device = verified.device;
+  } catch (err) {
+    if (err instanceof AuthError) {
+      const internalReason = err.internalCode ?? err.code;
+      const internalDetail = err.internalDetail ?? err.message;
+      try {
+        await recordSecurityEvent(env.DB, {
+          orgId: organization.id,
+          actorAdminId: adminContext.administrator.id,
+          deviceId: request.headers.get('X-Device-Id')?.trim() ?? null,
+          eventType: 'device_verify_denial',
+          severity: classifySecurityEventSeverity(internalReason),
+          reasonCode: internalReason,
+          detail: internalDetail,
+          createdAtSec: nowSec,
+        });
+      } catch {
+        // Never mask authentication denial if audit persistence fails
+      }
+    }
+    throw err;
+  }
 
   const payload: DeviceVerifyResponse = {
     verified: true,

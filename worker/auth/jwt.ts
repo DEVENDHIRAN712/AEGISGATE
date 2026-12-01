@@ -1,12 +1,21 @@
 export class AuthError extends Error {
   readonly status: 401 | 403;
   readonly code: string;
+  readonly internalCode?: string;
+  readonly internalDetail?: string;
 
-  constructor(status: 401 | 403, code: string, message: string) {
+  constructor(
+    status: 401 | 403,
+    code: string,
+    message: string,
+    internal?: { internalCode?: string; internalDetail?: string },
+  ) {
     super(message);
     this.name = 'AuthError';
     this.status = status;
     this.code = code;
+    this.internalCode = internal?.internalCode;
+    this.internalDetail = internal?.internalDetail;
   }
 }
 

@@ -134,6 +134,8 @@ export async function enforceAccessEvaluation(
       if (verifiedOrgId) {
         const headerDeviceId =
           verifiedDeviceId ?? request.headers.get('X-Device-Id')?.trim() ?? null;
+        const internalReason = err.internalCode ?? err.code;
+        const internalDetail = err.internalDetail ?? err.message;
         try {
           await recordSecurityEvent(env.DB, {
             orgId: verifiedOrgId,
@@ -142,9 +144,9 @@ export async function enforceAccessEvaluation(
             deviceId: headerDeviceId,
             zoneId: parsedZoneId,
             eventType: 'pep_enforcement_denial',
-            severity: classifySecurityEventSeverity(err.code),
-            reasonCode: err.code,
-            detail: err.message,
+            severity: classifySecurityEventSeverity(internalReason),
+            reasonCode: internalReason,
+            detail: internalDetail,
             decisionId,
             createdAtSec: nowSec,
           });

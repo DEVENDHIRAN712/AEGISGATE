@@ -9,18 +9,14 @@ import { AuthError } from '../auth/jwt';
 import type { AuthMiddlewareOptions } from '../auth/middleware';
 import type { Env } from '../env';
 import {
+  VALID_POLICY_POSTURE_CHECKS,
+  validatePolicyFields,
+} from '../policy/validation';
+import {
   HttpError,
-  optionalString,
   parseJsonBody,
   requireNonEmptyString,
 } from '../utils/http';
-
-const VALID_POSTURE_CHECKS: PostureCheckType[] = [
-  'warp_connected',
-  'disk_encryption',
-  'firewall',
-  'os_compliance',
-];
 
 const PRIVILEGED_OP_PERMISSIONS = new Set([
   'zone:lockdown',
@@ -74,72 +70,6 @@ function mapPolicy(row: PolicyDbRow): PolicyRecord {
     updatedBy: row.updated_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-  };
-}
-
-function parseRequiredPostureChecks(raw: unknown): PostureCheckType[] {
-  if (raw === undefined) {
-    return [...VALID_POSTURE_CHECKS];
-  }
-  if (
-    !Array.isArray(raw) ||
-    raw.length === 0 ||
-    raw.some(
-      (c) =>
-        typeof c !== 'string' ||
-        !VALID_POSTURE_CHECKS.includes(c as PostureCheckType),
-    )
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'requiredPostureChecks must be a non-empty array of valid posture check types',
-    );
-  }
-  return [...new Set(raw as PostureCheckType[])];
-}
-
-function parseAllowedHours(raw: unknown): AllowedHoursWindow | null {
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'allowedHours must be an object or null',
-    );
-  }
-  const obj = raw as Record<string, unknown>;
-  if (
-    !Array.isArray(obj.daysUtc) ||
-    obj.daysUtc.length === 0 ||
-    obj.daysUtc.some((d) => typeof d !== 'number' || !Number.isInteger(d) || d < 0 || d > 6)
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'allowedHours.daysUtc must contain integers 0..6',
-    );
-  }
-  if (
-    typeof obj.startHourUtc !== 'number' ||
-    !Number.isInteger(obj.startHourUtc) ||
-    obj.startHourUtc < 0 ||
-    obj.startHourUtc > 23 ||
-    typeof obj.endHourUtc !== 'number' ||
-    !Number.isInteger(obj.endHourUtc) ||
-    obj.endHourUtc < 1 ||
-    obj.endHourUtc > 24
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'allowedHours startHourUtc (0..23) and endHourUtc (1..24) must be valid integers',
-    );
-  }
-  return {
-    daysUtc: [...new Set(obj.daysUtc as number[])],
-    startHourUtc: obj.startHourUtc,
-    endHourUtc: obj.endHourUtc,
   };
 }
 
@@ -302,91 +232,27 @@ export async function handleCreatePolicy(
   );
   const body = await parseJsonBody(request);
   const name = requireNonEmptyString(body, 'name', 100);
-  const zoneId = optionalString(body, 'zoneId', 128) ?? null;
-  const requiredRoleId = optionalString(body, 'requiredRoleId', 128) ?? null;
-  const requiredPermission =
-    optionalString(body, 'requiredPermission', 64) ?? 'zone:enter';
-  const requireZoneAccessGrant =
-    body.requireZoneAccessGrant === undefined
-      ? true
-      : Boolean(body.requireZoneAccessGrant);
-
-  if (
-    body.requireZoneAccessGrant !== undefined &&
-    typeof body.requireZoneAccessGrant !== 'boolean'
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'requireZoneAccessGrant must be a boolean',
-    );
-  }
-
-  const priority =
-    body.priority === undefined ? 100 : (body.priority as number);
-  if (
-    typeof priority !== 'number' ||
-    !Number.isInteger(priority) ||
-    priority < 1 ||
-    priority > 1000
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'priority must be an integer between 1 and 1000',
-    );
-  }
-
-  const maxRiskScore =
-    body.maxRiskScore === undefined ? 59 : (body.maxRiskScore as number);
-  if (
-    typeof maxRiskScore !== 'number' ||
-    !Number.isInteger(maxRiskScore) ||
-    maxRiskScore < 0 ||
-    maxRiskScore > 100
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'maxRiskScore must be an integer between 0 and 100',
-    );
-  }
-
-  const requiredPostureChecks = parseRequiredPostureChecks(
-    body.requiredPostureChecks,
-  );
-  const allowedHours = parseAllowedHours(body.allowedHours);
-
-  const effectiveFrom =
-    body.effectiveFrom === undefined || body.effectiveFrom === null
-      ? null
-      : (body.effectiveFrom as number);
-  const expiresAt =
-    body.expiresAt === undefined || body.expiresAt === null
-      ? null
-      : (body.expiresAt as number);
-
-  if (
-    (effectiveFrom !== null &&
-      (typeof effectiveFrom !== 'number' || !Number.isInteger(effectiveFrom))) ||
-    (expiresAt !== null &&
-      (typeof expiresAt !== 'number' || !Number.isInteger(expiresAt)))
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'effectiveFrom and expiresAt must be integer Unix timestamps',
-    );
-  }
+  const validated = validatePolicyFields(body, {
+    zoneId: null,
+    requiredRoleId: null,
+    requiredPermission: 'zone:enter',
+    requireZoneAccessGrant: true,
+    priority: 100,
+    maxRiskScore: 59,
+    requiredPostureChecks: VALID_POLICY_POSTURE_CHECKS,
+    allowedHours: null,
+    effectiveFrom: null,
+    expiresAt: null,
+  });
 
   await validatePolicyReferencesAndAuthority(env, {
     orgId: organization.id,
     adminRole: organization.role,
-    zoneId,
-    requiredRoleId,
-    requiredPermission,
-    requireZoneAccessGrant,
-    priority,
+    zoneId: validated.zoneId,
+    requiredRoleId: validated.requiredRoleId,
+    requiredPermission: validated.requiredPermission,
+    requireZoneAccessGrant: validated.requireZoneAccessGrant,
+    priority: validated.priority,
   });
 
   const existingName = await env.DB.prepare(
@@ -418,16 +284,16 @@ export async function handleCreatePolicy(
       id,
       organization.id,
       name,
-      zoneId,
-      requiredRoleId,
-      requiredPermission,
-      requireZoneAccessGrant ? 1 : 0,
-      JSON.stringify(requiredPostureChecks),
-      allowedHours ? JSON.stringify(allowedHours) : null,
-      maxRiskScore,
-      priority,
-      effectiveFrom,
-      expiresAt,
+      validated.zoneId,
+      validated.requiredRoleId,
+      validated.requiredPermission,
+      validated.requireZoneAccessGrant ? 1 : 0,
+      JSON.stringify(validated.requiredPostureChecks),
+      validated.allowedHours ? JSON.stringify(validated.allowedHours) : null,
+      validated.maxRiskScore,
+      validated.priority,
+      validated.effectiveFrom,
+      validated.expiresAt,
       adminId,
       adminId,
       nowSec,
@@ -479,84 +345,34 @@ export async function handleUpdatePolicyVersion(
     .first<{ max_ver: number }>();
   const nextVersion = (maxVerRow?.max_ver ?? existing.version) + 1;
 
-  const zoneId =
-    body.zoneId === null
-      ? null
-      : (optionalString(body, 'zoneId', 128) ?? existing.zone_id);
-  const requiredRoleId =
-    body.requiredRoleId === null
-      ? null
-      : (optionalString(body, 'requiredRoleId', 128) ??
-        existing.required_role_id);
-  const requiredPermission =
-    optionalString(body, 'requiredPermission', 64) ??
-    existing.required_permission;
-  const requireZoneAccessGrant =
-    body.requireZoneAccessGrant === undefined
-      ? existing.require_zone_access_grant === 1
-      : Boolean(body.requireZoneAccessGrant);
+  const existingChecks = JSON.parse(
+    existing.required_posture_checks_json,
+  ) as PostureCheckType[];
+  const existingHours = existing.allowed_hours_json
+    ? (JSON.parse(existing.allowed_hours_json) as AllowedHoursWindow)
+    : null;
 
-  const priority =
-    body.priority === undefined ? existing.priority : (body.priority as number);
-  if (
-    typeof priority !== 'number' ||
-    !Number.isInteger(priority) ||
-    priority < 1 ||
-    priority > 1000
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'priority must be an integer between 1 and 1000',
-    );
-  }
-
-  const maxRiskScore =
-    body.maxRiskScore === undefined
-      ? (existing.max_risk_score ?? 59)
-      : (body.maxRiskScore as number);
-  if (
-    typeof maxRiskScore !== 'number' ||
-    !Number.isInteger(maxRiskScore) ||
-    maxRiskScore < 0 ||
-    maxRiskScore > 100
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'maxRiskScore must be an integer between 0 and 100',
-    );
-  }
-
-  const requiredPostureChecks =
-    body.requiredPostureChecks === undefined
-      ? (JSON.parse(existing.required_posture_checks_json) as PostureCheckType[])
-      : parseRequiredPostureChecks(body.requiredPostureChecks);
-
-  const allowedHours =
-    body.allowedHours === undefined
-      ? existing.allowed_hours_json
-        ? (JSON.parse(existing.allowed_hours_json) as AllowedHoursWindow)
-        : null
-      : parseAllowedHours(body.allowedHours);
-
-  const effectiveFrom =
-    body.effectiveFrom === undefined
-      ? existing.effective_from
-      : (body.effectiveFrom as number | null);
-  const expiresAt =
-    body.expiresAt === undefined
-      ? existing.expires_at
-      : (body.expiresAt as number | null);
+  const validated = validatePolicyFields(body, {
+    zoneId: existing.zone_id,
+    requiredRoleId: existing.required_role_id,
+    requiredPermission: existing.required_permission,
+    requireZoneAccessGrant: existing.require_zone_access_grant === 1,
+    priority: existing.priority,
+    maxRiskScore: existing.max_risk_score ?? 59,
+    requiredPostureChecks: existingChecks,
+    allowedHours: existingHours,
+    effectiveFrom: existing.effective_from,
+    expiresAt: existing.expires_at,
+  });
 
   await validatePolicyReferencesAndAuthority(env, {
     orgId: organization.id,
     adminRole: organization.role,
-    zoneId,
-    requiredRoleId,
-    requiredPermission,
-    requireZoneAccessGrant,
-    priority,
+    zoneId: validated.zoneId,
+    requiredRoleId: validated.requiredRoleId,
+    requiredPermission: validated.requiredPermission,
+    requireZoneAccessGrant: validated.requireZoneAccessGrant,
+    priority: validated.priority,
   });
 
   const newId = `pol-${crypto.randomUUID()}`;
@@ -579,16 +395,16 @@ export async function handleUpdatePolicyVersion(
       organization.id,
       existing.name,
       nextVersion,
-      zoneId,
-      requiredRoleId,
-      requiredPermission,
-      requireZoneAccessGrant ? 1 : 0,
-      JSON.stringify(requiredPostureChecks),
-      allowedHours ? JSON.stringify(allowedHours) : null,
-      maxRiskScore,
-      priority,
-      effectiveFrom,
-      expiresAt,
+      validated.zoneId,
+      validated.requiredRoleId,
+      validated.requiredPermission,
+      validated.requireZoneAccessGrant ? 1 : 0,
+      JSON.stringify(validated.requiredPostureChecks),
+      validated.allowedHours ? JSON.stringify(validated.allowedHours) : null,
+      validated.maxRiskScore,
+      validated.priority,
+      validated.effectiveFrom,
+      validated.expiresAt,
       existing.created_by,
       adminId,
       nowSec,

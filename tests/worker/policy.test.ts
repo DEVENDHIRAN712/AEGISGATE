@@ -1006,10 +1006,11 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
         body: { zoneId: 'zone-md-sub', action: 'zone:enter' },
       },
     );
-    expect(crossOrgDevRes.status).toBe(403);
+    // F9: cross-organization unknown device returns consistent external 401 without device-existence oracle
+    expect(crossOrgDevRes.status).toBe(401);
     expect(
       ((await crossOrgDevRes.json()) as PolicyDecisionResponse).reasonCodes,
-    ).toContain('unknown_device');
+    ).toContain('invalid_device_signature');
 
     // 4. Missing applicable policy -> DENY (no_active_policy)
     await typedEnv.DB.prepare(

@@ -52,16 +52,31 @@ export class SimulatedPostureProvider implements PostureProvider {
     const nowSec = Math.floor((ctx.nowMs ?? Date.now()) / 1000);
     const observedAt =
       input.observedAt !== undefined ? input.observedAt : nowSec;
-    if (!Number.isFinite(observedAt) || observedAt < 0) {
-      throw new HttpError(400, 'validation_error', 'Invalid observedAt');
+    if (!Number.isInteger(observedAt) || observedAt < 0) {
+      throw new HttpError(
+        400,
+        'validation_error',
+        'observedAt must be a non-negative integer timestamp',
+      );
+    }
+    if (observedAt > nowSec + 60) {
+      throw new HttpError(
+        400,
+        'posture_future_timestamp',
+        'observedAt exceeds allowed 60s future clock skew',
+      );
     }
 
     const ttlSeconds =
       input.ttlSeconds !== undefined
         ? input.ttlSeconds
         : DEFAULT_POSTURE_TTL_SEC;
-    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 0) {
-      throw new HttpError(400, 'validation_error', 'Invalid ttlSeconds');
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 0) {
+      throw new HttpError(
+        400,
+        'validation_error',
+        'ttlSeconds must be a non-negative integer',
+      );
     }
     const expiresAt = observedAt + ttlSeconds;
 

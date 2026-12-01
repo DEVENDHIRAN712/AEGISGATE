@@ -6,6 +6,7 @@ import type {
 import type { EmployeeStatus } from '../../shared/types/rbac';
 import { AuthError } from '../auth/jwt';
 import type { Env } from '../env';
+import { readBoundedBodyBytes } from '../utils/http';
 import {
   buildCanonicalRequestString,
   importEcP256PublicKey,
@@ -88,6 +89,9 @@ export async function verifySignedDeviceRequest(
     );
   }
 
+  // Enforce bounded body read BEFORE hashing or JSON parsing (F12).
+  const rawBodyBytes = await readBoundedBodyBytes(request);
+
   const row = await env.DB.prepare(
     `SELECT
        d.id, d.org_id, d.employee_id, d.public_key_jwk, d.key_fingerprint,
@@ -100,37 +104,21 @@ export async function verifySignedDeviceRequest(
     .bind(deviceId, orgId)
     .first<DeviceWithEmployeeRow>();
 
+  // Prevent device-existence enumeration (F9): never disclose unknown_device externally;
+  // log unknown_device internally while returning consistent 401 invalid_device_signature.
   if (!row) {
     throw new AuthError(
-      403,
-      'unknown_device',
-      'Device is not enrolled in the active organization',
+      401,
+      'invalid_device_signature',
+      'Invalid ECDSA P-256 device signature',
+      {
+        internalCode: 'unknown_device',
+        internalDetail: 'Device is not enrolled in the active organization',
+      },
     );
   }
 
-  if (row.trust_status === 'revoked') {
-    throw new AuthError(
-      403,
-      'device_revoked',
-      'Device cryptographic identity has been revoked',
-    );
-  }
-  if (row.trust_status !== 'trusted') {
-    throw new AuthError(
-      403,
-      'device_not_trusted',
-      `Device trust status '${row.trust_status}' cannot authenticate`,
-    );
-  }
-  if (row.employee_status !== 'active') {
-    throw new AuthError(
-      403,
-      'employee_inactive',
-      'Associated employee identity is suspended or offboarded',
-    );
-  }
-
-  const rawBodyBytes = new Uint8Array(await request.arrayBuffer());
+  // Verify ECDSA P-256 cryptographic proof BEFORE inspecting sensitive trust or employee state (F9).
   const bodyHashHex = await sha256Hex(rawBodyBytes);
   const url = new URL(request.url);
   const requestPath = `${url.pathname}${url.search}`;
@@ -179,6 +167,29 @@ export async function verifySignedDeviceRequest(
       401,
       'nonce_reused',
       'Request nonce has already been used (replay rejected)',
+    );
+  }
+
+  // Only expose device revocation / trust / employee status after valid cryptographic proof & nonce.
+  if (row.trust_status === 'revoked') {
+    throw new AuthError(
+      403,
+      'device_revoked',
+      'Device cryptographic identity has been revoked',
+    );
+  }
+  if (row.trust_status !== 'trusted') {
+    throw new AuthError(
+      403,
+      'device_not_trusted',
+      `Device trust status '${row.trust_status}' cannot authenticate`,
+    );
+  }
+  if (row.employee_status !== 'active') {
+    throw new AuthError(
+      403,
+      'employee_inactive',
+      'Associated employee identity is suspended or offboarded',
     );
   }
 

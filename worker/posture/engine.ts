@@ -109,6 +109,90 @@ function selectProvider(
   );
 }
 
+const REQUIRED_POSTURE_CHECK_TYPES: readonly PostureCheckType[] = [
+  'warp_connected',
+  'disk_encryption',
+  'firewall',
+  'os_compliance',
+];
+const MAX_POSTURE_FUTURE_SKEW_SEC = 60;
+
+function validatePostureChecksSet(
+  checks: readonly {
+    checkType: PostureCheckType;
+    observedAt: number;
+    expiresAt: number;
+  }[],
+  nowSec: number,
+  options: { rejectOnViolation: boolean },
+): boolean {
+  const seen = new Set<PostureCheckType>();
+  for (const check of checks) {
+    if (!REQUIRED_POSTURE_CHECK_TYPES.includes(check.checkType)) {
+      if (options.rejectOnViolation) {
+        throw new HttpError(
+          400,
+          'posture_invalid_check_type',
+          `Unsupported posture check type '${check.checkType}'`,
+        );
+      }
+      return false;
+    }
+    if (seen.has(check.checkType)) {
+      if (options.rejectOnViolation) {
+        throw new HttpError(
+          400,
+          'posture_duplicate_check_type',
+          `Duplicate posture check type '${check.checkType}'`,
+        );
+      }
+      return false;
+    }
+    seen.add(check.checkType);
+
+    if (
+      !Number.isInteger(check.observedAt) ||
+      !Number.isInteger(check.expiresAt) ||
+      check.observedAt < 0 ||
+      check.expiresAt < check.observedAt
+    ) {
+      if (options.rejectOnViolation) {
+        throw new HttpError(
+          400,
+          'posture_invalid_timestamp',
+          `Invalid timestamps on posture check '${check.checkType}'`,
+        );
+      }
+      return false;
+    }
+    if (check.observedAt > nowSec + MAX_POSTURE_FUTURE_SKEW_SEC) {
+      if (options.rejectOnViolation) {
+        throw new HttpError(
+          400,
+          'posture_future_timestamp',
+          `Posture check '${check.checkType}' timestamp exceeds allowed 60s future skew`,
+        );
+      }
+      return false;
+    }
+  }
+
+  for (const requiredType of REQUIRED_POSTURE_CHECK_TYPES) {
+    if (!seen.has(requiredType)) {
+      if (options.rejectOnViolation) {
+        throw new HttpError(
+          400,
+          'posture_incomplete_checks',
+          `Missing required posture check type '${requiredType}'`,
+        );
+      }
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function computeCheckEvaluationStatus(
   rawResult: PostureStatus,
   observedAt: number,
@@ -119,23 +203,49 @@ function computeCheckEvaluationStatus(
   if (rawResult === 'FAIL') {
     return 'FAIL';
   }
+  if (
+    !Number.isInteger(observedAt) ||
+    !Number.isInteger(expiresAt) ||
+    observedAt < 0 ||
+    observedAt > nowSec + MAX_POSTURE_FUTURE_SKEW_SEC ||
+    expiresAt < observedAt
+  ) {
+    return 'UNKNOWN';
+  }
   if (nowSec > expiresAt || nowSec - observedAt > maxAgeSec) {
     return 'STALE';
   }
-  return rawResult;
+  if (rawResult === 'UNKNOWN' || rawResult === 'STALE') {
+    return rawResult;
+  }
+  return 'PASS';
 }
 
-function aggregateOverallStatus(statuses: PostureStatus[]): {
+function aggregateOverallStatus(
+  checks: readonly { checkType: PostureCheckType; evaluationStatus: PostureStatus }[],
+): {
   overallStatus: PostureStatus;
   reasonCode: string;
 } {
+  const statuses = checks.map((c) => c.evaluationStatus);
+  const distinctTypes = new Set(checks.map((c) => c.checkType));
+  const hasDuplicates = distinctTypes.size !== checks.length;
+  const hasAllFour = REQUIRED_POSTURE_CHECK_TYPES.every((t) =>
+    distinctTypes.has(t),
+  );
+
   if (statuses.includes('FAIL')) {
     return { overallStatus: 'FAIL', reasonCode: 'posture_check_failed' };
   }
   if (statuses.includes('STALE')) {
     return { overallStatus: 'STALE', reasonCode: 'posture_signal_stale' };
   }
-  if (statuses.includes('UNKNOWN') || statuses.length < 4) {
+  if (
+    statuses.includes('UNKNOWN') ||
+    hasDuplicates ||
+    !hasAllFour ||
+    statuses.some((s) => s !== 'PASS')
+  ) {
     return { overallStatus: 'UNKNOWN', reasonCode: 'posture_signal_unknown' };
   }
   return { overallStatus: 'PASS', reasonCode: 'all_checks_passed' };
@@ -237,6 +347,9 @@ export async function evaluateAndPersistDevicePosture(params: {
   });
 
   const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
+  validatePostureChecksSet(collected.checks, nowSec, {
+    rejectOnViolation: true,
+  });
   const evaluationId = `peval-${crypto.randomUUID()}`;
 
   const evaluatedChecks: PostureSignalRecord[] = collected.checks.map((c) => {
@@ -258,9 +371,7 @@ export async function evaluateAndPersistDevicePosture(params: {
     };
   });
 
-  const aggregated = aggregateOverallStatus(
-    evaluatedChecks.map((c) => c.evaluationStatus),
-  );
+  const aggregated = aggregateOverallStatus(evaluatedChecks);
   const overallStatus = aggregated.overallStatus;
   const reasonCode =
     overallStatus === 'UNKNOWN' && collected.overrideReasonCode
@@ -403,14 +514,21 @@ export async function inspectDevicePosture(
   const isStale =
     nowSec > latest.expires_at ||
     nowSec - latest.observed_at > DEFAULT_POSTURE_TTL_SEC;
+  const checksValid = validatePostureChecksSet(checks, nowSec, {
+    rejectOnViolation: false,
+  });
 
   let effectiveStatus: PostureStatus;
   if (device.trust_status !== 'trusted') {
     effectiveStatus = 'FAIL';
+  } else if (!checksValid) {
+    const agg = aggregateOverallStatus(checks);
+    effectiveStatus = agg.overallStatus === 'FAIL' ? 'FAIL' : 'UNKNOWN';
   } else {
-    effectiveStatus = aggregateOverallStatus(
-      checks.map((c) => c.evaluationStatus),
-    ).overallStatus;
+    effectiveStatus = aggregateOverallStatus(checks).overallStatus;
+    if (isStale && effectiveStatus === 'PASS') {
+      effectiveStatus = 'STALE';
+    }
   }
 
   return {

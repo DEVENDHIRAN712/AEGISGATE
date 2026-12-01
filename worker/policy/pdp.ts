@@ -9,6 +9,10 @@ import type { EmployeeStatus, ZoneStatus } from '../../shared/types/rbac';
 import { inspectDevicePosture } from '../posture/engine';
 import { assessAccessRisk } from '../risk/engine';
 import type { Env } from '../env';
+import {
+  revalidatePersistedPolicyRow,
+  validateAllowedHours,
+} from './validation';
 
 export interface PdpEvaluationInput {
   orgId: string;
@@ -45,39 +49,63 @@ function isWithinAllowedHours(
   if (!windowJson) {
     return { passed: true, detail: 'No time restriction configured' };
   }
-  let win: AllowedHoursWindow;
+  let win: AllowedHoursWindow | null;
   try {
-    win = JSON.parse(windowJson) as AllowedHoursWindow;
+    const parsed = JSON.parse(windowJson) as unknown;
+    win = validateAllowedHours(parsed);
   } catch {
-    return { passed: false, detail: 'Invalid time window configuration (fail closed)' };
+    return {
+      passed: false,
+      detail: 'Invalid time window configuration (fail closed)',
+    };
+  }
+  if (!win) {
+    return {
+      passed: false,
+      detail: 'Invalid null time window configuration (fail closed)',
+    };
   }
 
   const dt = new Date(nowMs);
   const dayUtc = dt.getUTCDay();
   const hourUtc = dt.getUTCHours();
 
-  if (!Array.isArray(win.daysUtc) || !win.daysUtc.includes(dayUtc)) {
-    return {
-      passed: false,
-      detail: `UTC day ${dayUtc} outside allowed days [${(win.daysUtc ?? []).join(',')}]`,
-    };
+  // Same-day window [startHourUtc, endHourUtc) applies on configured daysUtc.
+  if (win.startHourUtc < win.endHourUtc) {
+    const inSameDayWindow =
+      win.daysUtc.includes(dayUtc) &&
+      hourUtc >= win.startHourUtc &&
+      hourUtc < win.endHourUtc;
+    return inSameDayWindow
+      ? {
+          passed: true,
+          detail: `UTC day ${dayUtc} hour ${hourUtc} within allowed window`,
+        }
+      : {
+          passed: false,
+          detail: `UTC day ${dayUtc} hour ${hourUtc} outside allowed window [${win.startHourUtc}, ${win.endHourUtc}) on [${win.daysUtc.join(',')}]`,
+        };
   }
 
-  const inHourRange =
-    win.startHourUtc <= win.endHourUtc
-      ? hourUtc >= win.startHourUtc && hourUtc < win.endHourUtc
-      : hourUtc >= win.startHourUtc || hourUtc < win.endHourUtc;
+  // Overnight window (startHourUtc > endHourUtc):
+  // - [startHourUtc..23] belongs to the configured start day `dayUtc`
+  // - [0..endHourUtc) spills over from `prevDayUtc` (start day `(dayUtc + 6) % 7`)
+  const prevDayUtc = (dayUtc + 6) % 7;
+  const inEveningStartDay =
+    hourUtc >= win.startHourUtc && win.daysUtc.includes(dayUtc);
+  const inMorningSpillover =
+    hourUtc < win.endHourUtc && win.daysUtc.includes(prevDayUtc);
 
-  if (!inHourRange) {
+  if (inEveningStartDay || inMorningSpillover) {
     return {
-      passed: false,
-      detail: `UTC hour ${hourUtc} outside allowed window [${win.startHourUtc}, ${win.endHourUtc})`,
+      passed: true,
+      detail: `UTC day ${dayUtc} hour ${hourUtc} within overnight window [${win.startHourUtc}, ${win.endHourUtc})`,
     };
   }
 
   return {
-    passed: true,
-    detail: `UTC day ${dayUtc} hour ${hourUtc} within allowed window`,
+    passed: false,
+    detail: `UTC day ${dayUtc} hour ${hourUtc} outside overnight window [${win.startHourUtc}, ${win.endHourUtc}) for start days [${win.daysUtc.join(',')}]`,
   };
 }
 
@@ -327,6 +355,61 @@ export async function evaluateZeroTrustPolicy(
     // from silently falling through to weaker zone or org-wide defaults.
     const governingCandidates =
       zoneCandidates.length > 0 ? zoneCandidates : orgWideCandidates;
+
+    const invalidPersisted = governingCandidates
+      .map((candidate) => ({
+        candidate,
+        validation: revalidatePersistedPolicyRow(candidate),
+      }))
+      .find((item) => !item.validation.valid);
+
+    if (invalidPersisted && !invalidPersisted.validation.valid) {
+      conditions.push({
+        condition: 'policy_configuration_valid',
+        passed: false,
+        detail: `Policy '${invalidPersisted.candidate.name}' v${invalidPersisted.candidate.version} failed revalidation: ${invalidPersisted.validation.detail}`,
+      });
+      reasonCodes.push('invalid_policy_configuration');
+
+      const explanation = `Access denied: ${reasonCodes.join(', ')}.`;
+      await persistDecision(env.DB, {
+        decisionId,
+        orgId: input.orgId,
+        actorAdminId,
+        employeeId: input.employeeId,
+        deviceId: input.deviceId,
+        zoneId: input.zoneId,
+        requestedAction: input.requestedAction,
+        policyId: invalidPersisted.candidate.id,
+        policyVersion: invalidPersisted.candidate.version,
+        riskAssessmentId: null,
+        riskScore: null,
+        decision: 'DENY',
+        reasonCodes,
+        conditions,
+        explanation,
+        decidedAt: nowSec,
+      });
+
+      return {
+        decisionId,
+        decision: 'DENY',
+        decidedAt: nowSec,
+        orgId: input.orgId,
+        actorAdminId,
+        subjectEmployeeId: input.employeeId,
+        zoneId: input.zoneId,
+        requestedAction: input.requestedAction,
+        policyId: invalidPersisted.candidate.id,
+        policyVersion: invalidPersisted.candidate.version,
+        riskAssessmentId: null,
+        riskScore: null,
+        evaluatedConditions: conditions,
+        reasonCodes,
+        explanation,
+        enforcementAction: 'NONE_PHASE_6',
+      };
+    }
 
     const expiredOrFuturePolicy = governingCandidates.find(
       (candidate) =>
