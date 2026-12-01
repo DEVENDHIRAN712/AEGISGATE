@@ -1,0 +1,66 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aegisgate",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-30",
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/ws/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "aegisgate-local",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "LOCK_COORDINATOR",
+        "class_name": "LockCoordinatorDO"
+      },
+      {
+        "name": "RISK_WINDOW",
+        "class_name": "RiskWindowDO"
+      },
+      {
+        "name": "AUDIT_CHECKPOINT",
+        "class_name": "AuditCheckpointDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "LockCoordinatorDO",
+        "RiskWindowDO",
+        "AuditCheckpointDO"
+      ]
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "development",
+    "APP_NAME": "AEGISGATE",
+    "ALLOWED_ORIGIN": "http://localhost:5173",
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    "CF_ACCESS_AUD": "",
+    "SIMULATED_POSTURE_ENABLED": "true"
+  },
+  "env": {
+    "production": {
+      "vars": {
+        "ENVIRONMENT": "production",
+        "APP_NAME": "AEGISGATE",
+        "ALLOWED_ORIGIN": "",
+        "CF_ACCESS_TEAM_DOMAIN": "",
+        "CF_ACCESS_AUD": "",
+        "SIMULATED_POSTURE_ENABLED": "false"
+      }
+    }
+  }
+}

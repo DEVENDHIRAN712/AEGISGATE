@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build & Vite outputs
+dist/
+.vite/
+
+# Wrangler local state & generated types
+.wrangler/
+worker-configuration.d.ts
+
+# Local environment secrets (never commit)
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+.env
+.env.*
+!.env.example
+
+# Test & coverage
+coverage/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log

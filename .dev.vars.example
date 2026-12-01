@@ -1,0 +1,13 @@
+# Local Wrangler environment overrides (copy to .dev.vars for local dev)
+# Never commit .dev.vars or real secrets to version control.
+ENVIRONMENT=development
+ALLOWED_ORIGIN=http://localhost:5173
+
+# Cloudflare Access (optional locally if testing Access JWT verification)
+CF_ACCESS_TEAM_DOMAIN=
+CF_ACCESS_AUD=
+
+# Development-only HMAC signing secret (minimum 32 characters; replace locally)
+# Ignored unconditionally when ENVIRONMENT != development
+DEV_AUTH_SECRET=replace-with-local-32-plus-char-random-secret
+SIMULATED_POSTURE_ENABLED=true
