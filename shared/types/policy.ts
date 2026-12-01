@@ -37,6 +37,22 @@ export interface EvaluatedCondition {
   detail: string;
 }
 
+/**
+ * Minimal external enforcement payload returned to PEP callers (F10).
+ * Internal risk scores, policy thresholds, priorities, and condition details
+ * are withheld from enforcement responses and restricted to authorized admins.
+ */
+export interface AccessEnforcementResponse {
+  decisionId: string;
+  decision: PolicyDecisionResult;
+  decidedAt: number;
+  orgId: string;
+  zoneId: string | null;
+  requestedAction: string;
+  reasonCode: string;
+  enforcementAction: 'NONE_PHASE_6';
+}
+
 export interface PolicyDecisionResponse {
   decisionId: string;
   decision: PolicyDecisionResult;

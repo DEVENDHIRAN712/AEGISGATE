@@ -345,16 +345,10 @@ export async function evaluateZeroTrustPolicy(
       .all<PolicyRow>();
 
     const allMatchedCandidates = policiesRes.results ?? [];
-    const zoneCandidates = allMatchedCandidates.filter(
-      (p) => p.zone_id === input.zoneId,
-    );
-    const orgWideCandidates = allMatchedCandidates.filter(
-      (p) => p.zone_id === null,
-    );
-    // Zone-specific tier overrides org-wide defaults; prevent expired strict zone policies
-    // from silently falling through to weaker zone or org-wide defaults.
-    const governingCandidates =
-      zoneCandidates.length > 0 ? zoneCandidates : orgWideCandidates;
+    // Evaluate ALL applicable zone-specific and organization-wide mandatory policies
+    // so zone-specific policies cannot weaken org-wide baseline security restrictions.
+    // Zone-specific policies remain ordered first for precedence when all applicable policies pass.
+    const governingCandidates = allMatchedCandidates;
 
     const invalidPersisted = governingCandidates
       .map((candidate) => ({

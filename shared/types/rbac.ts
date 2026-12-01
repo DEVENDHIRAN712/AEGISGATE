@@ -17,6 +17,7 @@ export type AdminPermission =
   | 'policies:read'
   | 'policies:manage'
   | 'access:evaluate'
+  | 'decisions:diagnostics'
   | 'risk:read';
 
 export interface EmployeeRecord {

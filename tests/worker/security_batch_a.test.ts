@@ -232,6 +232,9 @@ describe('Security Remediation Batch A (F1, F2, F3, F4, F5, F8)', () => {
         requestPath: path,
         bodyHashHex,
         deviceId: options.signedDevice.deviceId,
+        orgId: options.orgId ?? 'org-northstar',
+        host: 'aegisgate.example',
+        environment: options.envOverrides?.ENVIRONMENT ?? 'production',
         timestampMs: ts,
         nonce,
       });
@@ -602,7 +605,16 @@ describe('Security Remediation Batch A (F1, F2, F3, F4, F5, F8)', () => {
       },
     );
     expect(zonePrecDeny.status).toBe(403);
-    const zonePrecBody = (await zonePrecDeny.json()) as PolicyDecisionResponse;
+    const zonePrecEnf = (await zonePrecDeny.json()) as { decisionId: string };
+    const zonePrecDiagRes = await callApi(
+      'GET',
+      `/api/decisions/${zonePrecEnf.decisionId}`,
+      aliceToken,
+      { orgId: 'org-northstar', nowMs },
+    );
+    const zonePrecBody = (
+      (await zonePrecDiagRes.json()) as { decision: PolicyDecisionResponse }
+    ).decision;
     expect(zonePrecBody.policyId).toBe(zoneStrictId);
     expect(zonePrecBody.reasonCodes).toContain('missing_required_role');
 
@@ -656,8 +668,19 @@ describe('Security Remediation Batch A (F1, F2, F3, F4, F5, F8)', () => {
       },
     );
     expect(expiredFallthroughDeny.status).toBe(403);
+    const expiredEnf = (await expiredFallthroughDeny.json()) as {
+      decisionId: string;
+    };
+    const expiredDiagRes = await callApi(
+      'GET',
+      `/api/decisions/${expiredEnf.decisionId}`,
+      aliceToken,
+      { orgId: 'org-northstar', nowMs },
+    );
     expect(
-      ((await expiredFallthroughDeny.json()) as PolicyDecisionResponse).reasonCodes,
+      (
+        (await expiredDiagRes.json()) as { decision: PolicyDecisionResponse }
+      ).decision.reasonCodes,
     ).toContain('policy_expired');
 
     // 3. Explicit deny-overrides across multiple applicable active policies at different priorities
@@ -701,8 +724,18 @@ describe('Security Remediation Batch A (F1, F2, F3, F4, F5, F8)', () => {
       },
     );
     expect(denyOverrideRes.status).toBe(403);
-    const denyOverrideBody =
-      (await denyOverrideRes.json()) as PolicyDecisionResponse;
+    const denyOverrideEnf = (await denyOverrideRes.json()) as {
+      decisionId: string;
+    };
+    const denyOverrideDiagRes = await callApi(
+      'GET',
+      `/api/decisions/${denyOverrideEnf.decisionId}`,
+      aliceToken,
+      { orgId: 'org-northstar', nowMs },
+    );
+    const denyOverrideBody = (
+      (await denyOverrideDiagRes.json()) as { decision: PolicyDecisionResponse }
+    ).decision;
     expect(denyOverrideBody.decision).toBe('DENY');
     expect(denyOverrideBody.policyId).toBe(denyTierId);
     expect(denyOverrideBody.reasonCodes).toContain('missing_required_role');

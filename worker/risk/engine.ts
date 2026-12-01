@@ -58,13 +58,22 @@ export async function assessAccessRisk(
         zoneId: input.zoneId,
         nowMs,
       });
-      windowSnapshot = reserved.snapshot;
+      if (reserved.rejected || !reserved.snapshot) {
+        dependencyFailed = true;
+      } else {
+        windowSnapshot = reserved.snapshot;
+      }
     } else {
-      windowSnapshot = await riskStub.getRiskWindowSnapshot(
+      const snap = await riskStub.getRiskWindowSnapshot(
         input.orgId,
         input.employeeId,
         nowMs,
       );
+      if (snap.rejected) {
+        dependencyFailed = true;
+      } else {
+        windowSnapshot = snap;
+      }
     }
   } catch {
     dependencyFailed = true;
@@ -129,24 +138,47 @@ export async function assessAccessRisk(
   }
 
   // 3. Device posture deficit & downgrade detection (cap 35)
+  // Detects PASS -> FAIL, PASS -> STALE, PASS -> UNKNOWN, and keeps posture_downgrade
+  // active across consecutive non-PASS evaluations until a valid PASS recovery is recorded.
   let postureBase = 0;
   if (input.postureStatus === 'FAIL') postureBase = 25;
   else if (input.postureStatus === 'STALE') postureBase = 20;
   else if (input.postureStatus === 'UNKNOWN') postureBase = 15;
 
   let downgradeBonus = 0;
+  let consecutiveNonPass = 0;
   if (input.postureStatus !== 'PASS') {
-    const prevEvals = await env.DB.prepare(
+    const historyRes = await env.DB.prepare(
       `SELECT overall_status FROM device_posture_evaluations
        WHERE org_id = ? AND device_id = ?
        ORDER BY evaluated_at DESC, rowid DESC
-       LIMIT 2`,
+       LIMIT 50`,
     )
       .bind(input.orgId, input.deviceId)
       .all<{ overall_status: PostureStatus }>();
 
-    const rows = prevEvals.results ?? [];
-    if (rows.length >= 2 && rows[1].overall_status === 'PASS') {
+    const rows = historyRes.results ?? [];
+    let foundPriorPass = false;
+    for (const r of rows) {
+      if (r.overall_status === 'PASS') {
+        foundPriorPass = true;
+        break;
+      }
+      consecutiveNonPass += 1;
+    }
+
+    if (!foundPriorPass && rows.length === 50) {
+      const olderPass = await env.DB.prepare(
+        `SELECT 1 AS found FROM device_posture_evaluations
+         WHERE org_id = ? AND device_id = ? AND overall_status = 'PASS'
+         LIMIT 1`,
+      )
+        .bind(input.orgId, input.deviceId)
+        .first<{ found: number }>();
+      foundPriorPass = olderPass !== null;
+    }
+
+    if (foundPriorPass) {
       downgradeBonus = 10;
     }
   }
@@ -159,7 +191,7 @@ export async function assessAccessRisk(
       scoreContribution: postureScore,
       detail:
         downgradeBonus > 0
-          ? `Device posture downgraded from PASS to ${input.postureStatus}`
+          ? `Device posture downgraded from PASS to ${input.postureStatus}${consecutiveNonPass > 1 ? ` (${consecutiveNonPass} consecutive non-PASS evaluations)` : ''}`
           : `Device posture status is ${input.postureStatus}`,
     });
     reasonCodes.push(

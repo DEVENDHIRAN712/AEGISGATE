@@ -10,6 +10,8 @@ import { readBoundedBodyBytes } from '../utils/http';
 import {
   buildCanonicalRequestString,
   importEcP256PublicKey,
+  normalizeRequestHost,
+  normalizeSigningEnvironment,
   sha256Hex,
   verifyEcP256Signature,
 } from './crypto';
@@ -89,8 +91,51 @@ export async function verifySignedDeviceRequest(
     );
   }
 
+  // Reject explicit non-v2 signature version declarations fail-closed (F11).
+  const sigVersionHeader = request.headers
+    .get('X-Device-Signature-Version')
+    ?.trim()
+    .toLowerCase();
+  if (sigVersionHeader && sigVersionHeader !== 'v2') {
+    throw new AuthError(
+      401,
+      'invalid_device_signature',
+      'Unsupported device signature version',
+      {
+        internalCode: 'unsupported_signature_version',
+        internalDetail: `Rejected non-v2 device signature version '${sigVersionHeader}'`,
+      },
+    );
+  }
+
   // Enforce bounded body read BEFORE hashing or JSON parsing (F12).
   const rawBodyBytes = await readBoundedBodyBytes(request);
+
+  // Normalize host and environment strictly before cryptographic verification (F11).
+  const url = new URL(request.url);
+  let normalizedHost: string;
+  let normalizedEnvironment: string;
+  try {
+    normalizedHost = normalizeRequestHost(url.host, url.protocol);
+    const hostHeader = request.headers.get('Host')?.trim();
+    if (hostHeader) {
+      const normalizedHeaderHost = normalizeRequestHost(hostHeader, url.protocol);
+      if (normalizedHeaderHost !== normalizedHost) {
+        throw new Error('Host header mismatch');
+      }
+    }
+    normalizedEnvironment = normalizeSigningEnvironment(env.ENVIRONMENT ?? '');
+  } catch {
+    throw new AuthError(
+      401,
+      'invalid_device_signature',
+      'Invalid ECDSA P-256 device signature',
+      {
+        internalCode: 'invalid_request_host_or_env',
+        internalDetail: 'Invalid request host, conflicting Host header, or missing environment',
+      },
+    );
+  }
 
   const row = await env.DB.prepare(
     `SELECT
@@ -118,9 +163,8 @@ export async function verifySignedDeviceRequest(
     );
   }
 
-  // Verify ECDSA P-256 cryptographic proof BEFORE inspecting sensitive trust or employee state (F9).
+  // Verify ECDSA P-256 V2 cryptographic proof BEFORE inspecting sensitive trust or employee state (F9, F11).
   const bodyHashHex = await sha256Hex(rawBodyBytes);
-  const url = new URL(request.url);
   const requestPath = `${url.pathname}${url.search}`;
 
   const canonical = buildCanonicalRequestString({
@@ -128,6 +172,10 @@ export async function verifySignedDeviceRequest(
     requestPath,
     bodyHashHex,
     deviceId,
+    orgId,
+    host: normalizedHost,
+    environment: normalizedEnvironment,
+    protocol: url.protocol,
     timestampMs: timestampRaw,
     nonce,
   });
@@ -148,19 +196,32 @@ export async function verifySignedDeviceRequest(
     );
   }
 
-  // Enforce single-use nonce replay protection via RiskWindowDO after signature check.
-  // Keep the nonce retained strictly past (timestampMs + MAX_CLOCK_SKEW_MS) so a request
-  // signed at the +60s clock-skew boundary cannot be replayed right at +120s.
+  // Enforce single-use nonce replay protection via explicit nonce:<orgId>:<deviceId> DO namespace (F16)
+  // and keep retained strictly past (timestampMs + MAX_CLOCK_SKEW_MS) (F8).
   const effectiveNonceTtlMs =
     Math.max(NONCE_TTL_MS, timestampMs - nowMs + MAX_CLOCK_SKEW_MS) +
     NONCE_EXPIRY_SAFETY_MARGIN_MS;
-  const riskDoId = env.RISK_WINDOW.idFromName(`${orgId}:${deviceId}`);
+  const riskDoId = env.RISK_WINDOW.idFromName(`nonce:${orgId}:${deviceId}`);
   const riskStub = env.RISK_WINDOW.get(riskDoId);
-  const { accepted } = await riskStub.consumeNonce(
-    `${orgId}:${deviceId}:${nonce}`,
-    effectiveNonceTtlMs,
+  const { accepted, rejectedReason } = await riskStub.consumeNonce({
+    orgId,
+    deviceId,
+    nonceKey: `${orgId}:${deviceId}:${nonce}`,
+    ttlMs: effectiveNonceTtlMs,
     nowMs,
-  );
+  });
+
+  if (rejectedReason) {
+    throw new AuthError(
+      403,
+      'access_denied',
+      'Device verification failed closed due to tenant isolation mismatch',
+      {
+        internalCode: 'do_tenant_isolation_error',
+        internalDetail: rejectedReason,
+      },
+    );
+  }
 
   if (!accepted) {
     throw new AuthError(

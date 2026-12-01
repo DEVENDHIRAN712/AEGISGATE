@@ -243,6 +243,9 @@ describe('Security Remediation Batch B (F6, F7, F9, F12, F13)', () => {
         requestPath: path,
         bodyHashHex,
         deviceId: options.signedDevice.deviceId,
+        orgId: options.orgId ?? 'org-northstar',
+        host: 'aegisgate.example',
+        environment: options.envOverrides?.ENVIRONMENT ?? 'production',
         timestampMs: ts,
         nonce,
       });

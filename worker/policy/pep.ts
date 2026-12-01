@@ -1,4 +1,4 @@
-import type { PolicyDecisionResponse } from '../../shared/types/policy';
+import type { AccessEnforcementResponse } from '../../shared/types/policy';
 import { authorize } from '../auth/authorize';
 import { AuthError } from '../auth/jwt';
 import type { AuthMiddlewareOptions } from '../auth/middleware';
@@ -16,9 +16,10 @@ import { evaluateZeroTrustPolicy } from './pdp';
  * Policy Enforcement Point (PEP):
  * 1. Authenticates caller and verifies active organization + 'access:evaluate'.
  * 2. Rejects forged client posture headers (persisting security event once org context is verified).
- * 3. Verifies cryptographic ECDSA P-256 device proof + RiskWindowDO replay nonce.
+ * 3. Verifies cryptographic ECDSA P-256 V2 device proof + RiskWindowDO replay nonce.
  * 4. Invokes PDP with verified context only (never client-supplied claims).
- * 5. Persists authenticated PEP denials in D1 security_events and fails closed.
+ * 5. Returns minimal enforcement decision to callers (withholding internal diagnostics — F10),
+ *    while preserving complete internal audit trails in D1.
  */
 export async function enforceAccessEvaluation(
   request: Request,
@@ -116,7 +117,21 @@ export async function enforceAccessEvaluation(
       nowMs,
     });
 
-    return Response.json(pdpResult, {
+    // F10: Return strictly minimal enforcement outcome without risk scores,
+    // policy IDs/versions, thresholds, priorities, or internal conditions.
+    const enforcementResponse: AccessEnforcementResponse = {
+      decisionId: pdpResult.decisionId,
+      decision: pdpResult.decision,
+      decidedAt: pdpResult.decidedAt,
+      orgId: pdpResult.orgId,
+      zoneId: pdpResult.zoneId,
+      requestedAction: pdpResult.requestedAction,
+      reasonCode:
+        pdpResult.decision === 'ALLOW' ? 'access_allowed' : 'access_denied',
+      enforcementAction: pdpResult.enforcementAction,
+    };
+
+    return Response.json(enforcementResponse, {
       status: pdpResult.decision === 'ALLOW' ? 200 : 403,
     });
   } catch (err) {
@@ -129,8 +144,6 @@ export async function enforceAccessEvaluation(
 
     if (err instanceof AuthError) {
       const decisionId = `dec-${crypto.randomUUID()}`;
-      // Persist security events ONLY after caller authentication + org context succeeded,
-      // so unauthenticated traffic cannot pollute tenant audit/risk pipelines.
       if (verifiedOrgId) {
         const headerDeviceId =
           verifiedDeviceId ?? request.headers.get('X-Device-Id')?.trim() ?? null;
@@ -155,33 +168,23 @@ export async function enforceAccessEvaluation(
         }
       }
 
-      // Fail closed with sanitized PEP decision payload
-      const denied: PolicyDecisionResponse = {
+      // Sanitized external PEP denial payload (no internal diagnostic leakage)
+      const externalCode =
+        err.status === 401 ? err.code : 'access_denied';
+      const externalMessage =
+        err.status === 401 ? err.message : 'Access denied';
+      const denied: AccessEnforcementResponse = {
         decisionId,
         decision: 'DENY',
         decidedAt: nowSec,
         orgId: verifiedOrgId ?? 'restricted',
-        actorAdminId: verifiedAdminId,
-        subjectEmployeeId: verifiedEmployeeId,
-        zoneId: parsedZoneId,
+        zoneId: null,
         requestedAction: 'unknown',
-        policyId: null,
-        policyVersion: null,
-        riskAssessmentId: null,
-        riskScore: null,
-        evaluatedConditions: [
-          {
-            condition: 'pep_precondition',
-            passed: false,
-            detail: err.message,
-          },
-        ],
-        reasonCodes: [err.code],
-        explanation: `Access denied at enforcement point: ${err.code}.`,
+        reasonCode: externalCode,
         enforcementAction: 'NONE_PHASE_6',
       };
       return Response.json(
-        { ...denied, error: err.message, code: err.code },
+        { ...denied, error: externalMessage, code: externalCode },
         { status: err.status },
       );
     }
@@ -189,8 +192,7 @@ export async function enforceAccessEvaluation(
     return Response.json(
       {
         decision: 'DENY',
-        reasonCodes: ['pep_internal_error'],
-        explanation: 'Access denied: enforcement failed closed.',
+        reasonCode: 'pep_internal_error',
         enforcementAction: 'NONE_PHASE_6',
       },
       { status: 500 },

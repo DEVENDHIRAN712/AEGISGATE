@@ -1,3 +1,9 @@
+import {
+  buildCanonicalRequestStringV2,
+  normalizeRequestHost,
+  normalizeSigningEnvironment,
+  type CanonicalRequestV2Params,
+} from '../../shared/crypto/requestSigning';
 import type { EcP256PublicJwk } from '../../shared/types/devices';
 import { decodeBase64UrlToBytes } from '../auth/jwt';
 import { HttpError } from '../utils/http';
@@ -19,23 +25,12 @@ export function buildEnrollmentChallengePayload(params: {
   ].join('\n');
 }
 
-export function buildCanonicalRequestString(params: {
-  method: string;
-  requestPath: string;
-  bodyHashHex: string;
-  deviceId: string;
-  timestampMs: string;
-  nonce: string;
-}): string {
-  return [
-    'AEGISGATE-REQ-V1',
-    params.method.toUpperCase(),
-    params.requestPath,
-    params.bodyHashHex,
-    params.deviceId,
-    params.timestampMs,
-    params.nonce,
-  ].join('\n');
+export { normalizeRequestHost, normalizeSigningEnvironment };
+
+export function buildCanonicalRequestString(
+  params: CanonicalRequestV2Params,
+): string {
+  return buildCanonicalRequestStringV2(params);
 }
 
 export function validatePublicEcP256Jwk(raw: unknown): EcP256PublicJwk {

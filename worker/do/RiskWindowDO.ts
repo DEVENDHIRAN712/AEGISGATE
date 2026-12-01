@@ -18,14 +18,28 @@ export interface RiskEventInput {
   nowMs?: number;
 }
 
+export interface ConsumeNonceInput {
+  orgId: string;
+  deviceId: string;
+  nonceKey: string;
+  ttlMs: number;
+  nowMs?: number;
+}
+
+export type DoScopeCheckResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
 const SHORT_WINDOW_MS = 5 * 60 * 1000; // 5 min for failures & request frequency
 const LONG_WINDOW_MS = 15 * 60 * 1000; // 15 min for multi-zone / multi-device activity
 
 /**
- * Per-device/actor sliding-window velocity and replay-nonce tracker.
- * Maintains separate SQLite tables for:
- *  1) `used_nonces`: cryptographic replay protection
- *  2) `risk_events`: bounded rolling-window risk counters with duplicate event protection
+ * Per-tenant, per-actor Durable Object backing both:
+ *  1) `nonce:<orgId>:<deviceId>` — cryptographic replay protection (`used_nonces`)
+ *  2) `risk:<orgId>:<employeeId>` — rolling-window risk counters (`risk_events`)
+ *
+ * Each DO instance binds immutably on first use to `(namespace_kind, org_id, actor_id)`
+ * in `do_identity_binding` and fails closed on any tenant, namespace, or identity mismatch.
  */
 export class RiskWindowDO extends DurableObject<Env> {
   private initialized = false;
@@ -33,6 +47,14 @@ export class RiskWindowDO extends DurableObject<Env> {
   private ensureSchema(): void {
     if (this.initialized) return;
     this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS do_identity_binding (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        namespace_kind TEXT NOT NULL CHECK (namespace_kind IN ('nonce', 'risk')),
+        org_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        bound_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS used_nonces (
         nonce_key TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
@@ -58,20 +80,89 @@ export class RiskWindowDO extends DurableObject<Env> {
     this.initialized = true;
   }
 
+  private verifyBoundScope(
+    expectedKind: 'nonce' | 'risk',
+    orgId: string,
+    actorId: string,
+    nowMs: number,
+  ): DoScopeCheckResult {
+    const cleanOrg = orgId.trim();
+    const cleanActor = actorId.trim();
+    if (!cleanOrg || !cleanActor) {
+      return {
+        ok: false,
+        error: 'do_identity_missing: orgId and actorId must be non-empty',
+      };
+    }
+
+    const existing = this.ctx.storage.sql
+      .exec<{
+        namespace_kind: 'nonce' | 'risk';
+        org_id: string;
+        actor_id: string;
+      }>('SELECT namespace_kind, org_id, actor_id FROM do_identity_binding WHERE id = 1 LIMIT 1')
+      .toArray();
+
+    if (existing.length === 0) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO do_identity_binding (id, namespace_kind, org_id, actor_id, bound_at)
+         VALUES (1, ?, ?, ?, ?)`,
+        expectedKind,
+        cleanOrg,
+        cleanActor,
+        nowMs,
+      );
+      return { ok: true };
+    }
+
+    const bound = existing[0];
+    if (bound.namespace_kind !== expectedKind) {
+      return {
+        ok: false,
+        error: `do_namespace_mismatch: expected '${bound.namespace_kind}', got '${expectedKind}'`,
+      };
+    }
+    if (bound.org_id !== cleanOrg) {
+      return {
+        ok: false,
+        error: 'do_tenant_mismatch: organization identity mismatch',
+      };
+    }
+    if (bound.actor_id !== cleanActor) {
+      return {
+        ok: false,
+        error: 'do_identity_mismatch: actor identity mismatch',
+      };
+    }
+    return { ok: true };
+  }
+
   async ping(): Promise<{ ok: boolean; kind: string }> {
     return { ok: true, kind: 'RiskWindowDO' };
   }
 
   /**
-   * Atomically records a request nonce if not yet seen within its TTL window.
-   * Returns { accepted: false } on replay.
+   * Atomically records a request nonce inside `nonce:<orgId>:<deviceId>` if not yet seen.
+   * Returns { accepted: false } on replay or tenant/device identity mismatch.
    */
   async consumeNonce(
-    nonceKey: string,
-    ttlMs: number,
-    nowMs = Date.now(),
-  ): Promise<{ accepted: boolean }> {
+    input: ConsumeNonceInput,
+  ): Promise<{ accepted: boolean; rejectedReason?: string }> {
     this.ensureSchema();
+    const nowMs = input.nowMs ?? Date.now();
+    const scope = this.verifyBoundScope('nonce', input.orgId, input.deviceId, nowMs);
+    if (!scope.ok) {
+      return { accepted: false, rejectedReason: scope.error };
+    }
+
+    const expectedPrefix = `${input.orgId}:${input.deviceId}:`;
+    if (!input.nonceKey.startsWith(expectedPrefix)) {
+      return {
+        accepted: false,
+        rejectedReason: 'do_nonce_scope_mismatch: nonce key outside bound device scope',
+      };
+    }
+
     // Use strict `<` cleanup so a nonce at its exact expiration boundary is not purged prematurely.
     this.ctx.storage.sql.exec(
       'DELETE FROM used_nonces WHERE expires_at < ?',
@@ -81,7 +172,7 @@ export class RiskWindowDO extends DurableObject<Env> {
     const existing = this.ctx.storage.sql
       .exec<{ nonce_key: string }>(
         'SELECT nonce_key FROM used_nonces WHERE nonce_key = ? LIMIT 1',
-        nonceKey,
+        input.nonceKey,
       )
       .toArray();
 
@@ -91,8 +182,8 @@ export class RiskWindowDO extends DurableObject<Env> {
 
     this.ctx.storage.sql.exec(
       'INSERT INTO used_nonces (nonce_key, expires_at) VALUES (?, ?)',
-      nonceKey,
-      nowMs + ttlMs,
+      input.nonceKey,
+      nowMs + input.ttlMs,
     );
 
     return { accepted: true };
@@ -154,8 +245,19 @@ export class RiskWindowDO extends DurableObject<Env> {
     orgId: string,
     employeeId: string,
     nowMs = Date.now(),
-  ): Promise<RiskWindowSnapshot> {
+  ): Promise<RiskWindowSnapshot & { rejected?: boolean; error?: string }> {
     this.ensureSchema();
+    const scope = this.verifyBoundScope('risk', orgId, employeeId, nowMs);
+    if (!scope.ok) {
+      return {
+        recentFailuresCount: 0,
+        recentRequestCount: 0,
+        distinctZonesCount: 0,
+        distinctDevicesCount: 0,
+        rejected: true,
+        error: scope.error,
+      };
+    }
     return this.readRiskWindowSnapshotLocked(orgId, employeeId, nowMs);
   }
 
@@ -170,9 +272,19 @@ export class RiskWindowDO extends DurableObject<Env> {
     deviceId: string;
     zoneId: string | null;
     nowMs?: number;
-  }): Promise<{ snapshot: RiskWindowSnapshot; deduplicated: boolean }> {
+  }): Promise<{
+    snapshot?: RiskWindowSnapshot;
+    deduplicated: boolean;
+    rejected?: boolean;
+    error?: string;
+  }> {
     this.ensureSchema();
     const nowMs = input.nowMs ?? Date.now();
+    const scope = this.verifyBoundScope('risk', input.orgId, input.employeeId, nowMs);
+    if (!scope.ok) {
+      return { deduplicated: false, rejected: true, error: scope.error };
+    }
+
     const snapshot = this.readRiskWindowSnapshotLocked(
       input.orgId,
       input.employeeId,
@@ -217,13 +329,20 @@ export class RiskWindowDO extends DurableObject<Env> {
     zoneId: string | null;
     outcome: 'allow' | 'deny';
     nowMs?: number;
-  }): Promise<void> {
+  }): Promise<{ rejected?: boolean; error?: string }> {
     this.ensureSchema();
     const nowMs = input.nowMs ?? Date.now();
+    const scope = this.verifyBoundScope('risk', input.orgId, input.employeeId, nowMs);
+    if (!scope.ok) {
+      return { rejected: true, error: scope.error };
+    }
+
     const updated = this.ctx.storage.sql.exec(
-      'UPDATE risk_events SET outcome = ? WHERE event_id = ?',
+      'UPDATE risk_events SET outcome = ? WHERE event_id = ? AND org_id = ? AND employee_id = ?',
       input.outcome,
       input.eventId,
+      input.orgId,
+      input.employeeId,
     );
     if (updated.rowsWritten === 0) {
       this.ctx.storage.sql.exec(
@@ -240,6 +359,7 @@ export class RiskWindowDO extends DurableObject<Env> {
         nowMs + LONG_WINDOW_MS,
       );
     }
+    return {};
   }
 
   /**
@@ -248,9 +368,14 @@ export class RiskWindowDO extends DurableObject<Env> {
    */
   async recordRiskEvent(
     input: RiskEventInput,
-  ): Promise<{ deduplicated: boolean }> {
+  ): Promise<{ deduplicated: boolean; rejected?: boolean; error?: string }> {
     this.ensureSchema();
     const nowMs = input.nowMs ?? Date.now();
+    const scope = this.verifyBoundScope('risk', input.orgId, input.employeeId, nowMs);
+    if (!scope.ok) {
+      return { deduplicated: false, rejected: true, error: scope.error };
+    }
+
     this.ctx.storage.sql.exec(
       'DELETE FROM risk_events WHERE expires_at < ?',
       nowMs,

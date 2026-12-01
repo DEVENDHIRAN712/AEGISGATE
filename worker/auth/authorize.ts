@@ -29,6 +29,7 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'policies:read',
     'policies:manage',
     'access:evaluate',
+    'decisions:diagnostics',
     'risk:read',
   ],
   security_admin: [
@@ -45,6 +46,7 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'policies:read',
     'policies:manage',
     'access:evaluate',
+    'decisions:diagnostics',
     'risk:read',
   ],
   security_operator: [

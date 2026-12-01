@@ -1,3 +1,7 @@
+import {
+  buildCanonicalRequestStringV2,
+  signCanonicalDeviceRequest,
+} from '../../shared/crypto/requestSigning';
 import type { EcP256PublicJwk } from '../../shared/types/devices';
 
 const DB_NAME = 'aegisgate-device-keystore';
@@ -174,46 +178,4 @@ export async function signEnrollmentChallenge(
   return encodeBase64Url(new Uint8Array(sig));
 }
 
-export async function signCanonicalDeviceRequest(
-  privateKey: CryptoKey,
-  params: {
-    method: string;
-    requestPath: string;
-    bodyBytes: Uint8Array;
-    deviceId: string;
-    timestampMs?: number;
-    nonce?: string;
-  },
-): Promise<Record<string, string>> {
-  const timestampMs = String(params.timestampMs ?? Date.now());
-  const nonceBytes = crypto.getRandomValues(new Uint8Array(18));
-  const nonce = params.nonce ?? encodeBase64Url(nonceBytes);
-  const bodyDigest = await crypto.subtle.digest(
-    'SHA-256',
-    new Uint8Array(params.bodyBytes),
-  );
-  const bodyHashHex = toHex(new Uint8Array(bodyDigest));
-
-  const canonical = [
-    'AEGISGATE-REQ-V1',
-    params.method.toUpperCase(),
-    params.requestPath,
-    bodyHashHex,
-    params.deviceId,
-    timestampMs,
-    nonce,
-  ].join('\n');
-
-  const sig = await crypto.subtle.sign(
-    { name: 'ECDSA', hash: 'SHA-256' },
-    privateKey,
-    new TextEncoder().encode(canonical),
-  );
-
-  return {
-    'X-Device-Id': params.deviceId,
-    'X-Device-Timestamp': timestampMs,
-    'X-Device-Nonce': nonce,
-    'X-Device-Signature': encodeBase64Url(new Uint8Array(sig)),
-  };
-}
+export { buildCanonicalRequestStringV2, signCanonicalDeviceRequest };

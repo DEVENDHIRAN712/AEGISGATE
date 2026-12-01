@@ -3,6 +3,10 @@ import type { AuthMiddlewareOptions } from './auth/middleware';
 import { handleAccessEvaluate } from './routes/access';
 import { handleAuthMe } from './routes/auth';
 import {
+  handleGetDecisionDiagnostic,
+  handleListDecisionDiagnostics,
+} from './routes/decisions';
+import {
   handleBindCloudflareDevice,
   handleCompleteEnrollment,
   handleGetDevice,
@@ -383,6 +387,18 @@ async function routeApi(
   }
   if (path === '/api/access/evaluate' && method === 'POST') {
     return handleAccessEvaluate(request, env, authOptions);
+  }
+  if (path === '/api/decisions' && method === 'GET') {
+    return handleListDecisionDiagnostics(request, env, authOptions);
+  }
+  const decisionByIdMatch = /^\/api\/decisions\/([^/]+)$/.exec(path);
+  if (decisionByIdMatch && method === 'GET') {
+    return handleGetDecisionDiagnostic(
+      request,
+      env,
+      decodeURIComponent(decisionByIdMatch[1]),
+      authOptions,
+    );
   }
 
   // Adaptive Risk Intelligence
