@@ -18,6 +18,10 @@ export type AdminPermission =
   | 'policies:manage'
   | 'access:evaluate'
   | 'decisions:diagnostics'
+  | 'locks:read'
+  | 'locks:manage'
+  | 'locks:lockdown'
+  | 'locks:telemetry'
   | 'risk:read';
 
 export interface EmployeeRecord {

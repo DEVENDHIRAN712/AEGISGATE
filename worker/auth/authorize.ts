@@ -30,6 +30,10 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'policies:manage',
     'access:evaluate',
     'decisions:diagnostics',
+    'locks:read',
+    'locks:manage',
+    'locks:lockdown',
+    'locks:telemetry',
     'risk:read',
   ],
   security_admin: [
@@ -47,6 +51,10 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'policies:manage',
     'access:evaluate',
     'decisions:diagnostics',
+    'locks:read',
+    'locks:manage',
+    'locks:lockdown',
+    'locks:telemetry',
     'risk:read',
   ],
   security_operator: [
@@ -59,6 +67,8 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'posture:manage',
     'policies:read',
     'access:evaluate',
+    'locks:read',
+    'locks:telemetry',
     'risk:read',
   ],
   auditor: [
@@ -68,6 +78,8 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'devices:read',
     'posture:read',
     'policies:read',
+    'locks:read',
+    'locks:telemetry',
     'risk:read',
   ],
   read_only: [
@@ -77,6 +89,7 @@ const ADMIN_ROLE_PERMISSIONS: Record<MembershipRole, AdminPermission[]> = {
     'devices:read',
     'posture:read',
     'policies:read',
+    'locks:read',
     'risk:read',
   ],
 };

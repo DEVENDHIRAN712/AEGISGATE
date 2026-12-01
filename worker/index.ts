@@ -59,6 +59,25 @@ import {
   handleListZones,
   handleRevokeZoneAccess,
 } from './routes/zones';
+import {
+  handleActivateZoneLockdown,
+  handleDeactivateLock,
+  handleDoorAccessRequest,
+  handleGetLock,
+  handleGetLockStatus,
+  handleListLockAdminActions,
+  handleListLockHistory,
+  handleListLocks,
+  handleManualRelock,
+  handleRegisterLock,
+  handleReleaseZoneLockdown,
+  handleUpdateLock,
+} from './routes/locks';
+import {
+  handleIssueWsTicket,
+  handleRevokeZoneTelemetry,
+  handleWsLockTelemetryUpgrade,
+} from './routes/telemetry';
 import { handleRouteError } from './utils/http';
 
 export { LockCoordinatorDO } from './do/LockCoordinatorDO';
@@ -260,6 +279,35 @@ async function routeApi(
       authOptions,
     );
   }
+  const zoneLockdownReleaseMatch =
+    /^\/api\/zones\/([^/]+)\/lockdown\/release$/.exec(path);
+  if (zoneLockdownReleaseMatch && method === 'POST') {
+    return handleReleaseZoneLockdown(
+      request,
+      env,
+      decodeURIComponent(zoneLockdownReleaseMatch[1]),
+      authOptions,
+    );
+  }
+  const zoneLockdownMatch = /^\/api\/zones\/([^/]+)\/lockdown$/.exec(path);
+  if (zoneLockdownMatch && method === 'POST') {
+    return handleActivateZoneLockdown(
+      request,
+      env,
+      decodeURIComponent(zoneLockdownMatch[1]),
+      authOptions,
+    );
+  }
+  const zoneTelemetryRevokeMatch =
+    /^\/api\/zones\/([^/]+)\/telemetry\/revoke$/.exec(path);
+  if (zoneTelemetryRevokeMatch && method === 'POST') {
+    return handleRevokeZoneTelemetry(
+      request,
+      env,
+      decodeURIComponent(zoneTelemetryRevokeMatch[1]),
+      authOptions,
+    );
+  }
 
   // Devices & Cryptographic Identity
   if (path === '/api/devices/enroll/initiate' && method === 'POST') {
@@ -423,6 +471,85 @@ async function routeApi(
     return handleListSecurityEvents(request, env, authOptions);
   }
 
+  // Phase 8: Smart Lock Simulation Registry, Zero Trust Door Control & Telemetry Tickets
+  if (path === '/api/ws/ticket' && method === 'POST') {
+    return handleIssueWsTicket(request, env, authOptions);
+  }
+  if (path === '/api/locks' && method === 'GET') {
+    return handleListLocks(request, env, authOptions);
+  }
+  if (path === '/api/locks' && method === 'POST') {
+    return handleRegisterLock(request, env, authOptions);
+  }
+  if (path === '/api/locks/history' && method === 'GET') {
+    return handleListLockHistory(request, env, undefined, authOptions);
+  }
+  if (path === '/api/locks/admin-actions' && method === 'GET') {
+    return handleListLockAdminActions(request, env, authOptions);
+  }
+  const lockAccessMatch = /^\/api\/locks\/([^/]+)\/access$/.exec(path);
+  if (lockAccessMatch && method === 'POST') {
+    return handleDoorAccessRequest(
+      request,
+      env,
+      decodeURIComponent(lockAccessMatch[1]),
+      authOptions,
+    );
+  }
+  const lockManualRelockMatch = /^\/api\/locks\/([^/]+)\/lock$/.exec(path);
+  if (lockManualRelockMatch && method === 'POST') {
+    return handleManualRelock(
+      request,
+      env,
+      decodeURIComponent(lockManualRelockMatch[1]),
+      authOptions,
+    );
+  }
+  const lockDeactivateMatch = /^\/api\/locks\/([^/]+)\/deactivate$/.exec(path);
+  if (lockDeactivateMatch && method === 'POST') {
+    return handleDeactivateLock(
+      request,
+      env,
+      decodeURIComponent(lockDeactivateMatch[1]),
+      authOptions,
+    );
+  }
+  const lockStatusMatch = /^\/api\/locks\/([^/]+)\/status$/.exec(path);
+  if (lockStatusMatch && method === 'GET') {
+    return handleGetLockStatus(
+      request,
+      env,
+      decodeURIComponent(lockStatusMatch[1]),
+      authOptions,
+    );
+  }
+  const lockHistoryMatch = /^\/api\/locks\/([^/]+)\/history$/.exec(path);
+  if (lockHistoryMatch && method === 'GET') {
+    return handleListLockHistory(
+      request,
+      env,
+      decodeURIComponent(lockHistoryMatch[1]),
+      authOptions,
+    );
+  }
+  const lockByIdMatch = /^\/api\/locks\/([^/]+)$/.exec(path);
+  if (lockByIdMatch && method === 'GET') {
+    return handleGetLock(
+      request,
+      env,
+      decodeURIComponent(lockByIdMatch[1]),
+      authOptions,
+    );
+  }
+  if (lockByIdMatch && method === 'PATCH') {
+    return handleUpdateLock(
+      request,
+      env,
+      decodeURIComponent(lockByIdMatch[1]),
+      authOptions,
+    );
+  }
+
   return Response.json({ error: 'Not Found' }, { status: 404 });
 }
 
@@ -444,6 +571,14 @@ export async function handleWorkerFetch(
       return withHeaders(response, corsHeaders);
     } catch (err) {
       return withHeaders(handleRouteError(err), corsHeaders);
+    }
+  }
+
+  if (url.pathname === '/ws/locks' && request.method === 'GET') {
+    try {
+      return await handleWsLockTelemetryUpgrade(request, url, env, authOptions);
+    } catch (err) {
+      return handleRouteError(err);
     }
   }
 
