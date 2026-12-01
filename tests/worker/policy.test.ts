@@ -8,6 +8,7 @@ import migration0005 from '../../migrations/0005_device_posture.sql?raw';
 import migration0006 from '../../migrations/0006_zero_trust_policies.sql?raw';
 import migration0007 from '../../migrations/0007_decision_actor_audit.sql?raw';
 import migration0008 from '../../migrations/0008_adaptive_risk.sql?raw';
+import migration0009 from '../../migrations/0009_security_batch_a.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type { AuthErrorResponse } from '../../shared/types/auth';
 import type {
@@ -228,9 +229,15 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       'cf-sub-alice-001',
       nowMs,
     );
+    const deviceJwt = await adminToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      nowMs,
+    );
     const nowIso = new Date(nowMs).toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-policy-dev-001',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: nowIso },
@@ -242,7 +249,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     const res = await callApi('POST', '/api/posture/evaluate', token, {
       orgId: 'org-northstar',
       nowMs,
-      body: { deviceId: enrolledDeviceId },
+      body: { deviceId: enrolledDeviceId, deviceAccessJwt: deviceJwt },
     });
     expect(res.status).toBe(200);
   }
@@ -256,6 +263,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     await applySqlScript(typedEnv.DB, migration0006);
     await applySqlScript(typedEnv.DB, migration0007);
     await applySqlScript(typedEnv.DB, migration0008);
+    await applySqlScript(typedEnv.DB, migration0009);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('policy-key-1');
 
@@ -297,6 +305,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
         challengeId: ch.challengeId,
         publicKeyJwk: pubJwk,
         signature: sig,
+        cfDeviceId: 'cf-policy-dev-001',
       },
     });
     const { device } = (await compRes.json()) as { device: DeviceRecord };
@@ -371,28 +380,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       outsideWindowMs,
     );
 
-    const nowIso = new Date(insideWindowMs).toISOString();
-    getIdentityBody = {
-      email: 'alice.vance@northstar.example',
-      is_warp: true,
-      devicePosture: {
-        r1: { type: 'warp', success: true, timestamp: nowIso },
-        r2: { type: 'disk_encryption', success: true, timestamp: nowIso },
-        r3: { type: 'firewall', success: true, timestamp: nowIso },
-        r4: { type: 'os_version', success: true, timestamp: nowIso },
-      },
-    };
-    const evalPosture = await callApi(
-      'POST',
-      '/api/posture/evaluate',
-      aliceInside,
-      {
-        orgId: 'org-northstar',
-        nowMs: insideWindowMs,
-        body: { deviceId: enrolledDeviceId },
-      },
-    );
-    expect(evalPosture.status).toBe(200);
+    await refreshHealthyPosture(insideWindowMs);
 
     // 1. Missing operational permission (emp-101 has zone:enter/zone:unlock, NOT zone:lockdown)
     const missingPermRes = await callApi(
@@ -437,22 +425,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       },
     });
 
-    const outIso = new Date(outsideWindowMs).toISOString();
-    getIdentityBody = {
-      email: 'alice.vance@northstar.example',
-      is_warp: true,
-      devicePosture: {
-        r1: { type: 'warp', success: true, timestamp: outIso },
-        r2: { type: 'disk_encryption', success: true, timestamp: outIso },
-        r3: { type: 'firewall', success: true, timestamp: outIso },
-        r4: { type: 'os_version', success: true, timestamp: outIso },
-      },
-    };
-    await callApi('POST', '/api/posture/evaluate', aliceOutside, {
-      orgId: 'org-northstar',
-      nowMs: outsideWindowMs,
-      body: { deviceId: enrolledDeviceId },
-    });
+    await refreshHealthyPosture(outsideWindowMs);
 
     const missingZoneGrantRes = await callApi(
       'POST',
@@ -520,7 +493,12 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
         await callApi('POST', '/api/devices/enroll/complete', alice, {
           orgId: 'org-northstar',
           nowMs: baseMs,
-          body: { challengeId: ch2.challengeId, publicKeyJwk: pubJwk2, signature: sig2 },
+          body: {
+            challengeId: ch2.challengeId,
+            publicKeyJwk: pubJwk2,
+            signature: sig2,
+            cfDeviceId: 'cf-policy-dev-002',
+          },
         })
       ).json()) as { device: DeviceRecord }
     ).device;
@@ -537,9 +515,15 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     );
 
     // 2. Failed posture (firewall = false)
+    const danaDeviceJwt = await adminToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      baseMs,
+    );
     const nowIso = new Date(baseMs).toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-policy-dev-002',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: nowIso },
@@ -551,7 +535,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     await callApi('POST', '/api/posture/evaluate', alice, {
       orgId: 'org-northstar',
       nowMs: baseMs,
-      body: { deviceId: dev2.id },
+      body: { deviceId: dev2.id, deviceAccessJwt: danaDeviceJwt },
     });
 
     const failRes = await callApi('POST', '/api/access/evaluate', alice, {
@@ -567,7 +551,8 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
 
     // 3. Stale posture (healthy evaluation expires after >300s)
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-policy-dev-002',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: nowIso },
@@ -579,7 +564,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     await callApi('POST', '/api/posture/evaluate', alice, {
       orgId: 'org-northstar',
       nowMs: baseMs,
-      body: { deviceId: dev2.id },
+      body: { deviceId: dev2.id, deviceAccessJwt: danaDeviceJwt },
     });
 
     const staleToken = await adminToken(
@@ -728,6 +713,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       body: {
         name: 'Expired Cryo Window',
         zoneId: 'zone-ns-cryo',
+        requiredPermission: 'zone:unlock',
         priority: 25,
         expiresAt: nowSec - 10,
       },
@@ -928,15 +914,26 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
         await callApi('POST', '/api/devices/enroll/complete', alice, {
           orgId: 'org-northstar',
           nowMs,
-          body: { challengeId: ch.challengeId, publicKeyJwk: pubJwk, signature: sig },
+          body: {
+            challengeId: ch.challengeId,
+            publicKeyJwk: pubJwk,
+            signature: sig,
+            cfDeviceId: 'cf-policy-dev-003',
+          },
         })
       ).json()) as { device: DeviceRecord }
     ).device;
 
     // Seed healthy posture for freshDevice
+    const danaDeviceJwt = await adminToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      nowMs,
+    );
     const nowIso = new Date(nowMs).toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-policy-dev-003',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: nowIso },
@@ -948,7 +945,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     await callApi('POST', '/api/posture/evaluate', alice, {
       orgId: 'org-northstar',
       nowMs,
-      body: { deviceId: freshDevice.id },
+      body: { deviceId: freshDevice.id, deviceAccessJwt: danaDeviceJwt },
     });
 
     // 1. Unauthorized identity substitution: client supplies mismatched employeeId / orgId / deviceId
@@ -1054,9 +1051,15 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       'cf-sub-alice-001',
       tieMs,
     );
+    const danaTieJwt = await adminToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      tieMs,
+    );
     const tieIso = new Date(tieMs).toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-policy-dev-003',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: tieIso },
@@ -1068,7 +1071,7 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
     await callApi('POST', '/api/posture/evaluate', aliceTie, {
       orgId: 'org-northstar',
       nowMs: tieMs,
-      body: { deviceId: freshDevice.id },
+      body: { deviceId: freshDevice.id, deviceAccessJwt: danaTieJwt },
     });
 
     const tieRes = await callApi('POST', '/api/access/evaluate', aliceTie, {
@@ -1077,10 +1080,12 @@ describe('Phase 6: Zero Trust Policy Decision Engine (PDP / PEP)', () => {
       signedDevice: { deviceId: freshDevice.id, privateKey: freshKeys.privateKey },
       body: { zoneId: 'zone-ns-cryo', action: 'zone:unlock' },
     });
-    expect(tieRes.status).toBe(200);
+    // Batch A F3: explicit deny-overrides across conflicting applicable policies
+    expect(tieRes.status).toBe(403);
     const tieBody = (await tieRes.json()) as PolicyDecisionResponse;
-    expect(tieBody.policyId).toBe('pol-tie-a');
-    expect(tieBody.decision).toBe('ALLOW');
+    expect(tieBody.policyId).toBe('pol-tie-b');
+    expect(tieBody.decision).toBe('DENY');
+    expect(tieBody.reasonCodes).toContain('missing_required_role');
     expect(tieBody.actorAdminId).toBe('adm-alice');
     expect(tieBody.subjectEmployeeId).toBe('emp-101');
   });

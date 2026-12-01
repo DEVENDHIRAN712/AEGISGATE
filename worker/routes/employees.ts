@@ -547,3 +547,72 @@ export async function handleRevokeEmployeeRole(
 
   return Response.json({ revoked: true, employeeId, roleId });
 }
+
+export async function handleBindEmployeeIdentity(
+  request: Request,
+  env: Env,
+  employeeId: string,
+  authOptions?: AuthMiddlewareOptions,
+): Promise<Response> {
+  const { organization } = await authorize(
+    request,
+    env,
+    'employees:manage',
+    authOptions,
+  );
+  const body = await parseJsonBody(request);
+  const externalIssuer = requireNonEmptyString(body, 'externalIssuer', 256);
+  const externalSubject = requireNonEmptyString(body, 'externalSubject', 256);
+
+  const emp = await env.DB.prepare(
+    'SELECT id FROM employees WHERE id = ? AND org_id = ? LIMIT 1',
+  )
+    .bind(employeeId, organization.id)
+    .first<{ id: string }>();
+
+  if (!emp) {
+    throw new HttpError(
+      404,
+      'employee_not_found',
+      'Employee not found in active organization',
+    );
+  }
+
+  const conflicting = await env.DB.prepare(
+    `SELECT employee_id FROM employee_external_identities
+     WHERE org_id = ? AND external_issuer = ? AND external_subject = ? AND employee_id != ?
+     LIMIT 1`,
+  )
+    .bind(organization.id, externalIssuer, externalSubject, employeeId)
+    .first<{ employee_id: string }>();
+
+  if (conflicting) {
+    throw new HttpError(
+      409,
+      'external_identity_conflict',
+      'External (issuer, subject) identity is already bound to another employee in the organization',
+    );
+  }
+
+  const nowSec = Math.floor((authOptions?.nowMs ?? Date.now()) / 1000);
+  const id = `empext-${crypto.randomUUID()}`;
+  await env.DB.prepare(
+    `INSERT INTO employee_external_identities (id, org_id, employee_id, external_issuer, external_subject, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (org_id, employee_id, external_issuer)
+     DO UPDATE SET external_subject = excluded.external_subject`,
+  )
+    .bind(id, organization.id, employeeId, externalIssuer, externalSubject, nowSec)
+    .run();
+
+  return Response.json(
+    {
+      bound: true,
+      orgId: organization.id,
+      employeeId,
+      externalIssuer,
+      externalSubject,
+    },
+    { status: 200 },
+  );
+}

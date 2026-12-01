@@ -72,8 +72,9 @@ export class RiskWindowDO extends DurableObject<Env> {
     nowMs = Date.now(),
   ): Promise<{ accepted: boolean }> {
     this.ensureSchema();
+    // Use strict `<` cleanup so a nonce at its exact expiration boundary is not purged prematurely.
     this.ctx.storage.sql.exec(
-      'DELETE FROM used_nonces WHERE expires_at <= ?',
+      'DELETE FROM used_nonces WHERE expires_at < ?',
       nowMs,
     );
 
@@ -97,17 +98,13 @@ export class RiskWindowDO extends DurableObject<Env> {
     return { accepted: true };
   }
 
-  /**
-   * Queries current bounded rolling-window risk metrics without mutating counters.
-   */
-  async getRiskWindowSnapshot(
+  private readRiskWindowSnapshotLocked(
     orgId: string,
     employeeId: string,
-    nowMs = Date.now(),
-  ): Promise<RiskWindowSnapshot> {
-    this.ensureSchema();
+    nowMs: number,
+  ): RiskWindowSnapshot {
     this.ctx.storage.sql.exec(
-      'DELETE FROM risk_events WHERE expires_at <= ?',
+      'DELETE FROM risk_events WHERE expires_at < ?',
       nowMs,
     );
 
@@ -151,6 +148,101 @@ export class RiskWindowDO extends DurableObject<Env> {
   }
 
   /**
+   * Queries current bounded rolling-window risk metrics without mutating counters.
+   */
+  async getRiskWindowSnapshot(
+    orgId: string,
+    employeeId: string,
+    nowMs = Date.now(),
+  ): Promise<RiskWindowSnapshot> {
+    this.ensureSchema();
+    return this.readRiskWindowSnapshotLocked(orgId, employeeId, nowMs);
+  }
+
+  /**
+   * Atomically reads the current rolling risk snapshot AND reserves/records this attempt
+   * in one synchronous Durable Object turn so concurrent bursts cannot race past velocity checks.
+   */
+  async reserveRiskAttempt(input: {
+    eventId: string;
+    orgId: string;
+    employeeId: string;
+    deviceId: string;
+    zoneId: string | null;
+    nowMs?: number;
+  }): Promise<{ snapshot: RiskWindowSnapshot; deduplicated: boolean }> {
+    this.ensureSchema();
+    const nowMs = input.nowMs ?? Date.now();
+    const snapshot = this.readRiskWindowSnapshotLocked(
+      input.orgId,
+      input.employeeId,
+      nowMs,
+    );
+
+    const existing = this.ctx.storage.sql
+      .exec<{ event_id: string }>(
+        'SELECT event_id FROM risk_events WHERE event_id = ? LIMIT 1',
+        input.eventId,
+      )
+      .toArray();
+
+    if (existing.length > 0) {
+      return { snapshot, deduplicated: true };
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO risk_events (
+         event_id, org_id, employee_id, device_id, zone_id, outcome, occurred_at, expires_at
+       ) VALUES (?, ?, ?, ?, ?, 'allow', ?, ?)`,
+      input.eventId,
+      input.orgId,
+      input.employeeId,
+      input.deviceId,
+      input.zoneId,
+      nowMs,
+      nowMs + LONG_WINDOW_MS,
+    );
+
+    return { snapshot, deduplicated: false };
+  }
+
+  /**
+   * Updates a previously reserved risk attempt with its final ALLOW/DENY outcome.
+   */
+  async finalizeRiskEvent(input: {
+    eventId: string;
+    orgId: string;
+    employeeId: string;
+    deviceId: string;
+    zoneId: string | null;
+    outcome: 'allow' | 'deny';
+    nowMs?: number;
+  }): Promise<void> {
+    this.ensureSchema();
+    const nowMs = input.nowMs ?? Date.now();
+    const updated = this.ctx.storage.sql.exec(
+      'UPDATE risk_events SET outcome = ? WHERE event_id = ?',
+      input.outcome,
+      input.eventId,
+    );
+    if (updated.rowsWritten === 0) {
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO risk_events (
+           event_id, org_id, employee_id, device_id, zone_id, outcome, occurred_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.eventId,
+        input.orgId,
+        input.employeeId,
+        input.deviceId,
+        input.zoneId,
+        input.outcome,
+        nowMs,
+        nowMs + LONG_WINDOW_MS,
+      );
+    }
+  }
+
+  /**
    * Records an access evaluation outcome idempotently (keyed by unique eventId)
    * so duplicate events never inflate risk scores.
    */
@@ -160,7 +252,7 @@ export class RiskWindowDO extends DurableObject<Env> {
     this.ensureSchema();
     const nowMs = input.nowMs ?? Date.now();
     this.ctx.storage.sql.exec(
-      'DELETE FROM risk_events WHERE expires_at <= ?',
+      'DELETE FROM risk_events WHERE expires_at < ?',
       nowMs,
     );
 

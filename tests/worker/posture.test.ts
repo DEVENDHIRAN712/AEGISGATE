@@ -5,6 +5,10 @@ import migration0002 from '../../migrations/0002_external_identity_mappings.sql?
 import migration0003 from '../../migrations/0003_rbac_zones.sql?raw';
 import migration0004 from '../../migrations/0004_devices_enrollment.sql?raw';
 import migration0005 from '../../migrations/0005_device_posture.sql?raw';
+import migration0006 from '../../migrations/0006_zero_trust_policies.sql?raw';
+import migration0007 from '../../migrations/0007_decision_actor_audit.sql?raw';
+import migration0008 from '../../migrations/0008_adaptive_risk.sql?raw';
+import migration0009 from '../../migrations/0009_security_batch_a.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type { AuthErrorResponse } from '../../shared/types/auth';
 import type {
@@ -187,6 +191,10 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     await applySqlScript(typedEnv.DB, migration0003);
     await applySqlScript(typedEnv.DB, migration0004);
     await applySqlScript(typedEnv.DB, migration0005);
+    await applySqlScript(typedEnv.DB, migration0006);
+    await applySqlScript(typedEnv.DB, migration0007);
+    await applySqlScript(typedEnv.DB, migration0008);
+    await applySqlScript(typedEnv.DB, migration0009);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('posture-key-1');
 
@@ -240,6 +248,7 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
           challengeId: ch.challengeId,
           publicKeyJwk: pubJwk,
           signature: encodeBytesToBase64Url(sigBytes),
+          cfDeviceId: 'cf-warp-dev-001',
         },
       },
     );
@@ -253,7 +262,7 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     throwGetIdentityNetworkError = false;
     const nowIso = new Date().toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
       is_warp: true,
       device_id: 'cf-warp-dev-001',
       devicePosture: {
@@ -287,10 +296,18 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
 
   it('passes when all Cloudflare Access checks pass and records history', async () => {
     const token = await adminCfToken();
+    const deviceJwt = await adminCfToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+    );
     const evalRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     expect(evalRes.status).toBe(200);
@@ -328,6 +345,10 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
 
   it('detects disk encryption failure, firewall failure, and WARP disconnected', async () => {
     const token = await adminCfToken();
+    const deviceJwt = await adminCfToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+    );
     const nowIso = new Date().toISOString();
 
     // 1. Disk encryption failure
@@ -343,7 +364,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const diskFailRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     const diskEval = (
@@ -374,7 +399,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const fwFailRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     expect(
@@ -405,7 +434,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const warpFailRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     const warpEval = (
@@ -425,6 +458,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
       'cf-sub-alice-001',
       nowMs,
     );
+    const deviceJwt = await adminCfToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      nowMs,
+    );
 
     // 1. Unknown check (missing os_version rule) -> overallStatus UNKNOWN
     const nowIso = new Date(nowMs).toISOString();
@@ -436,7 +474,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const unknownRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId }, nowMs },
     );
     const unknownEval = (
@@ -455,7 +497,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const staleRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId }, nowMs },
     );
     const staleEval = (
@@ -473,7 +519,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId }, nowMs },
     );
 
@@ -491,6 +541,10 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
 
   it('rejects forged client posture headers and fails closed on Cloudflare integration failure', async () => {
     const token = await adminCfToken();
+    const deviceJwt = await adminCfToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+    );
 
     // 1. Forged client posture header
     const forgedRes = await callApi(
@@ -513,7 +567,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const cfErrRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     expect(cfErrRes.status).toBe(403);
@@ -526,7 +584,11 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     const netErrRes = await callApi(
       'POST',
       '/api/posture/evaluate',
-      { 'Cf-Access-Jwt-Assertion': token, 'X-Org-Id': 'org-northstar' },
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
       { body: { deviceId: enrolledDeviceId } },
     );
     expect(netErrRes.status).toBe(502);

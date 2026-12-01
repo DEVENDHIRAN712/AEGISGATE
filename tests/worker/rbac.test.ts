@@ -3,6 +3,12 @@ import { env } from 'cloudflare:test';
 import migration0001 from '../../migrations/0001_identity_auth.sql?raw';
 import migration0002 from '../../migrations/0002_external_identity_mappings.sql?raw';
 import migration0003 from '../../migrations/0003_rbac_zones.sql?raw';
+import migration0004 from '../../migrations/0004_devices_enrollment.sql?raw';
+import migration0005 from '../../migrations/0005_device_posture.sql?raw';
+import migration0006 from '../../migrations/0006_zero_trust_policies.sql?raw';
+import migration0007 from '../../migrations/0007_decision_actor_audit.sql?raw';
+import migration0008 from '../../migrations/0008_adaptive_risk.sql?raw';
+import migration0009 from '../../migrations/0009_security_batch_a.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type { AuthErrorResponse } from '../../shared/types/auth';
 import type {
@@ -153,6 +159,12 @@ describe('Phase 3: Employee Management, RBAC & Zone Tenant Security', () => {
     await applySqlScript(typedEnv.DB, migration0001);
     await applySqlScript(typedEnv.DB, migration0002);
     await applySqlScript(typedEnv.DB, migration0003);
+    await applySqlScript(typedEnv.DB, migration0004);
+    await applySqlScript(typedEnv.DB, migration0005);
+    await applySqlScript(typedEnv.DB, migration0006);
+    await applySqlScript(typedEnv.DB, migration0007);
+    await applySqlScript(typedEnv.DB, migration0008);
+    await applySqlScript(typedEnv.DB, migration0009);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('rbac-key-1');
   });

@@ -28,7 +28,11 @@ interface DeviceEmployeeRow {
   org_id: string;
   employee_id: string;
   trust_status: DeviceTrustStatus;
+  cf_device_id: string | null;
+  cf_identity_issuer: string | null;
+  cf_identity_subject: string | null;
   employee_status: EmployeeStatus;
+  employee_email: string;
 }
 
 interface EvalRow {
@@ -144,6 +148,7 @@ export async function evaluateAndPersistDevicePosture(params: {
   orgId: string;
   deviceId: string;
   requestedProvider?: PostureProviderKind;
+  deviceAccessJwt?: string;
   simulatedInput?: SimulatedPostureInput;
   fetcher?: typeof fetch;
   nowMs?: number;
@@ -151,7 +156,9 @@ export async function evaluateAndPersistDevicePosture(params: {
   assertNoForgedPostureHeaders(params.request);
 
   const device = await params.env.DB.prepare(
-    `SELECT d.id, d.org_id, d.employee_id, d.trust_status, e.status AS employee_status
+    `SELECT d.id, d.org_id, d.employee_id, d.trust_status,
+            d.cf_device_id, d.cf_identity_issuer, d.cf_identity_subject,
+            e.status AS employee_status, e.email AS employee_email
      FROM devices d
      INNER JOIN employees e ON e.org_id = d.org_id AND e.id = d.employee_id
      WHERE d.id = ? AND d.org_id = ?
@@ -190,6 +197,14 @@ export async function evaluateAndPersistDevicePosture(params: {
     );
   }
 
+  const extRows = await params.env.DB.prepare(
+    `SELECT external_issuer, external_subject
+     FROM employee_external_identities
+     WHERE org_id = ? AND employee_id = ?`,
+  )
+    .bind(params.orgId, device.employee_id)
+    .all<{ external_issuer: string; external_subject: string }>();
+
   const provider = selectProvider(
     params.env,
     params.adminContext.authMethod,
@@ -202,7 +217,20 @@ export async function evaluateAndPersistDevicePosture(params: {
     orgId: params.orgId,
     deviceId: params.deviceId,
     authenticatedEmail: params.adminContext.administrator.email,
+    callerIdentity: params.adminContext.externalIdentity,
     authMethod: params.adminContext.authMethod,
+    deviceBinding: {
+      employeeId: device.employee_id,
+      employeeEmail: device.employee_email,
+      employeeExternalIdentities: (extRows.results ?? []).map((row) => ({
+        issuer: row.external_issuer,
+        subject: row.external_subject,
+      })),
+      cfDeviceId: device.cf_device_id,
+      cfIdentityIssuer: device.cf_identity_issuer,
+      cfIdentitySubject: device.cf_identity_subject,
+    },
+    deviceAccessJwt: params.deviceAccessJwt,
     simulatedInput: params.simulatedInput,
     fetcher: params.fetcher,
     nowMs: params.nowMs,
@@ -230,9 +258,14 @@ export async function evaluateAndPersistDevicePosture(params: {
     };
   });
 
-  const { overallStatus, reasonCode } = aggregateOverallStatus(
+  const aggregated = aggregateOverallStatus(
     evaluatedChecks.map((c) => c.evaluationStatus),
   );
+  const overallStatus = aggregated.overallStatus;
+  const reasonCode =
+    overallStatus === 'UNKNOWN' && collected.overrideReasonCode
+      ? collected.overrideReasonCode
+      : aggregated.reasonCode;
 
   const statements: D1PreparedStatement[] = [
     params.env.DB.prepare(

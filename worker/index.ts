@@ -3,6 +3,7 @@ import type { AuthMiddlewareOptions } from './auth/middleware';
 import { handleAccessEvaluate } from './routes/access';
 import { handleAuthMe } from './routes/auth';
 import {
+  handleBindCloudflareDevice,
   handleCompleteEnrollment,
   handleGetDevice,
   handleGetDeviceStatus,
@@ -13,6 +14,7 @@ import {
 } from './routes/devices';
 import {
   handleAssignEmployeeRole,
+  handleBindEmployeeIdentity,
   handleCreateEmployee,
   handleDeactivateEmployee,
   handleGetEmployee,
@@ -33,6 +35,7 @@ import {
   handleGetRiskSummary,
   handleListRiskAssessments,
 } from './routes/risk';
+import { handleListSecurityEvents } from './routes/securityEvents';
 import {
   handleAssignRolePermissions,
   handleCreateRole,
@@ -157,6 +160,15 @@ async function routeApi(
       env,
       decodeURIComponent(empRoleDelMatch[1]),
       decodeURIComponent(empRoleDelMatch[2]),
+      authOptions,
+    );
+  }
+  const empIdentityMatch = /^\/api\/employees\/([^/]+)\/identity$/.exec(path);
+  if (empIdentityMatch && method === 'POST') {
+    return handleBindEmployeeIdentity(
+      request,
+      env,
+      decodeURIComponent(empIdentityMatch[1]),
       authOptions,
     );
   }
@@ -286,6 +298,17 @@ async function routeApi(
       authOptions,
     );
   }
+  const devBindCfMatch = /^\/api\/devices\/([^/]+)\/cloudflare-binding$/.exec(
+    path,
+  );
+  if (devBindCfMatch && method === 'POST') {
+    return handleBindCloudflareDevice(
+      request,
+      env,
+      decodeURIComponent(devBindCfMatch[1]),
+      authOptions,
+    );
+  }
   const devRevokeMatch = /^\/api\/devices\/([^/]+)\/revoke$/.exec(path);
   if (devRevokeMatch && method === 'POST') {
     return handleRevokeDevice(
@@ -377,6 +400,11 @@ async function routeApi(
       decodeURIComponent(riskByIdMatch[1]),
       authOptions,
     );
+  }
+
+  // Persistent Security Events
+  if (path === '/api/security/events' && method === 'GET') {
+    return handleListSecurityEvents(request, env, authOptions);
   }
 
   return Response.json({ error: 'Not Found' }, { status: 404 });

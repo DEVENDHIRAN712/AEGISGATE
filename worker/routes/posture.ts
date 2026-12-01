@@ -89,6 +89,7 @@ export async function handleEvaluatePosture(
     body.simulated && typeof body.simulated === 'object' && !Array.isArray(body.simulated)
       ? parseSimulatedInput(body.simulated as Record<string, unknown>)
       : undefined;
+  const deviceAccessJwt = optionalString(body, 'deviceAccessJwt', 8192);
 
   const evaluation = await evaluateAndPersistDevicePosture({
     request,
@@ -97,6 +98,7 @@ export async function handleEvaluatePosture(
     orgId: organization.id,
     deviceId,
     requestedProvider: providerRaw as PostureProviderKind | undefined,
+    deviceAccessJwt,
     simulatedInput,
     fetcher: authOptions?.fetcher,
     nowMs: authOptions?.nowMs,

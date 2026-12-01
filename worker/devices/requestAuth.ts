@@ -15,6 +15,7 @@ import {
 
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 const NONCE_TTL_MS = 120 * 1000;
+const NONCE_EXPIRY_SAFETY_MARGIN_MS = 5 * 1000;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 
 export interface VerifiedDeviceContext {
@@ -159,12 +160,17 @@ export async function verifySignedDeviceRequest(
     );
   }
 
-  // Enforce single-use nonce replay protection via RiskWindowDO after signature check
+  // Enforce single-use nonce replay protection via RiskWindowDO after signature check.
+  // Keep the nonce retained strictly past (timestampMs + MAX_CLOCK_SKEW_MS) so a request
+  // signed at the +60s clock-skew boundary cannot be replayed right at +120s.
+  const effectiveNonceTtlMs =
+    Math.max(NONCE_TTL_MS, timestampMs - nowMs + MAX_CLOCK_SKEW_MS) +
+    NONCE_EXPIRY_SAFETY_MARGIN_MS;
   const riskDoId = env.RISK_WINDOW.idFromName(`${orgId}:${deviceId}`);
   const riskStub = env.RISK_WINDOW.get(riskDoId);
   const { accepted } = await riskStub.consumeNonce(
     `${orgId}:${deviceId}:${nonce}`,
-    NONCE_TTL_MS,
+    effectiveNonceTtlMs,
     nowMs,
   );
 

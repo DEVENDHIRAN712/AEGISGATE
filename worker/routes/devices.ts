@@ -10,6 +10,7 @@ import type {
 } from '../../shared/types/devices';
 import type { EmployeeStatus } from '../../shared/types/rbac';
 import { authorize } from '../auth/authorize';
+import { verifyCloudflareAccessJwt } from '../auth/cfAccess';
 import { requireActiveOrganization } from '../auth/identity';
 import { AuthError, encodeBytesToBase64Url } from '../auth/jwt';
 import {
@@ -58,6 +59,9 @@ interface DeviceRow {
   platform: DevicePlatform;
   public_key_jwk: string;
   key_fingerprint: string;
+  cf_device_id: string | null;
+  cf_identity_issuer: string | null;
+  cf_identity_subject: string | null;
   trust_status: DeviceTrustStatus;
   attestation_kind: DeviceAttestationKind;
   enrolled_by: string;
@@ -76,6 +80,9 @@ function mapDevice(row: DeviceRow): DeviceRecord {
     platform: row.platform,
     publicKeyJwk: JSON.parse(row.public_key_jwk) as EcP256PublicJwk,
     keyFingerprint: row.key_fingerprint,
+    cfDeviceId: row.cf_device_id ?? null,
+    cfIdentityIssuer: row.cf_identity_issuer ?? null,
+    cfIdentitySubject: row.cf_identity_subject ?? null,
     trustStatus: row.trust_status,
     attestationKind: row.attestation_kind,
     enrolledBy: row.enrolled_by,
@@ -181,6 +188,8 @@ export async function handleCompleteEnrollment(
   const challengeId = requireNonEmptyString(body, 'challengeId', 128);
   const signature = requireNonEmptyString(body, 'signature', 256);
   const publicKeyJwk = validatePublicEcP256Jwk(body.publicKeyJwk);
+  const cfDeviceId = optionalString(body, 'cfDeviceId', 128) ?? null;
+  const deviceAccessJwt = optionalString(body, 'deviceAccessJwt', 8192);
 
   const challenge = await env.DB.prepare(
     `SELECT id, org_id, employee_id, device_name, platform, challenge_nonce, status, expires_at
@@ -302,12 +311,55 @@ export async function handleCompleteEnrollment(
   const deviceId = `dev-${crypto.randomUUID()}`;
   const publicJwkJson = JSON.stringify(publicKeyJwk);
 
+  if (cfDeviceId) {
+    const duplicateCf = await env.DB.prepare(
+      'SELECT id FROM devices WHERE org_id = ? AND cf_device_id = ? LIMIT 1',
+    )
+      .bind(organization.id, cfDeviceId)
+      .first<{ id: string }>();
+    if (duplicateCf) {
+      throw new HttpError(
+        409,
+        'cf_device_already_bound',
+        'Cloudflare device ID is already bound to another device in the organization',
+      );
+    }
+  }
+
+  let cfIdentityIssuer: string | null = null;
+  let cfIdentitySubject: string | null = null;
+  if (deviceAccessJwt) {
+    const claims = await verifyCloudflareAccessJwt(deviceAccessJwt, {
+      teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+      audience: env.CF_ACCESS_AUD,
+      fetcher: authOptions?.fetcher,
+      nowMs: authOptions?.nowMs,
+    });
+    const boundEmp = await env.DB.prepare(
+      `SELECT id FROM employee_external_identities
+       WHERE org_id = ? AND employee_id = ? AND external_issuer = ? AND external_subject = ?
+       LIMIT 1`,
+    )
+      .bind(organization.id, challenge.employee_id, claims.iss, claims.sub)
+      .first<{ id: string }>();
+    if (!boundEmp) {
+      throw new AuthError(
+        403,
+        'device_employee_identity_mismatch',
+        'Verified Cloudflare Access identity does not match the device employee binding',
+      );
+    }
+    cfIdentityIssuer = claims.iss;
+    cfIdentitySubject = claims.sub;
+  }
+
   await env.DB.prepare(
     `INSERT INTO devices (
        id, org_id, employee_id, device_name, platform, public_key_jwk,
-       key_fingerprint, trust_status, attestation_kind, enrolled_by,
+       key_fingerprint, cf_device_id, cf_identity_issuer, cf_identity_subject,
+       trust_status, attestation_kind, enrolled_by,
        enrolled_at, revoked_at, revoked_reason, last_seen_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'trusted', 'software_webcrypto', ?, ?, NULL, NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', 'software_webcrypto', ?, ?, NULL, NULL, NULL)`,
   )
     .bind(
       deviceId,
@@ -317,6 +369,9 @@ export async function handleCompleteEnrollment(
       challenge.platform,
       publicJwkJson,
       keyFingerprint,
+      cfDeviceId,
+      cfIdentityIssuer,
+      cfIdentitySubject,
       adminContext.administrator.id,
       nowSec,
     )
@@ -330,6 +385,9 @@ export async function handleCompleteEnrollment(
     platform: challenge.platform,
     publicKeyJwk,
     keyFingerprint,
+    cfDeviceId,
+    cfIdentityIssuer,
+    cfIdentitySubject,
     trustStatus: 'trusted',
     attestationKind: 'software_webcrypto',
     enrolledBy: adminContext.administrator.id,
@@ -362,7 +420,8 @@ export async function handleListDevices(
   }
 
   let sql = `SELECT id, org_id, employee_id, device_name, platform, public_key_jwk,
-                    key_fingerprint, trust_status, attestation_kind, enrolled_by,
+                    key_fingerprint, cf_device_id, cf_identity_issuer, cf_identity_subject,
+                    trust_status, attestation_kind, enrolled_by,
                     enrolled_at, revoked_at, revoked_reason, last_seen_at
              FROM devices
              WHERE org_id = ?`;
@@ -403,7 +462,8 @@ export async function handleGetDevice(
 
   const row = await env.DB.prepare(
     `SELECT id, org_id, employee_id, device_name, platform, public_key_jwk,
-            key_fingerprint, trust_status, attestation_kind, enrolled_by,
+            key_fingerprint, cf_device_id, cf_identity_issuer, cf_identity_subject,
+            trust_status, attestation_kind, enrolled_by,
             enrolled_at, revoked_at, revoked_reason, last_seen_at
      FROM devices
      WHERE id = ? AND org_id = ?
@@ -563,4 +623,106 @@ export async function handleVerifySignedDeviceRequest(
   };
 
   return Response.json(payload, { status: 200 });
+}
+
+export async function handleBindCloudflareDevice(
+  request: Request,
+  env: Env,
+  deviceId: string,
+  authOptions?: AuthMiddlewareOptions,
+): Promise<Response> {
+  const { organization } = await authorize(
+    request,
+    env,
+    'devices:manage',
+    authOptions,
+  );
+  const body = await parseJsonBody(request);
+  const cfDeviceId = requireNonEmptyString(body, 'cfDeviceId', 128);
+  const deviceAccessJwt =
+    optionalString(body, 'deviceAccessJwt', 8192) ??
+    request.headers.get('X-Device-Access-Jwt')?.trim();
+
+  const existing = await env.DB.prepare(
+    `SELECT id, employee_id, trust_status
+     FROM devices
+     WHERE id = ? AND org_id = ?
+     LIMIT 1`,
+  )
+    .bind(deviceId, organization.id)
+    .first<{ id: string; employee_id: string; trust_status: DeviceTrustStatus }>();
+
+  if (!existing) {
+    throw new HttpError(
+      404,
+      'device_not_found',
+      'Device not found in active organization',
+    );
+  }
+  if (existing.trust_status === 'revoked') {
+    throw new AuthError(
+      403,
+      'device_revoked',
+      'Cannot bind Cloudflare device identity to a revoked device',
+    );
+  }
+
+  const conflict = await env.DB.prepare(
+    'SELECT id FROM devices WHERE org_id = ? AND cf_device_id = ? AND id != ? LIMIT 1',
+  )
+    .bind(organization.id, cfDeviceId, deviceId)
+    .first<{ id: string }>();
+  if (conflict) {
+    throw new HttpError(
+      409,
+      'cf_device_already_bound',
+      'Cloudflare device ID is already bound to another device in the organization',
+    );
+  }
+
+  let cfIdentityIssuer: string | null = null;
+  let cfIdentitySubject: string | null = null;
+
+  if (deviceAccessJwt) {
+    const claims = await verifyCloudflareAccessJwt(deviceAccessJwt, {
+      teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+      audience: env.CF_ACCESS_AUD,
+      fetcher: authOptions?.fetcher,
+      nowMs: authOptions?.nowMs,
+    });
+    const boundEmp = await env.DB.prepare(
+      `SELECT id FROM employee_external_identities
+       WHERE org_id = ? AND employee_id = ? AND external_issuer = ? AND external_subject = ?
+       LIMIT 1`,
+    )
+      .bind(organization.id, existing.employee_id, claims.iss, claims.sub)
+      .first<{ id: string }>();
+    if (!boundEmp) {
+      throw new AuthError(
+        403,
+        'device_employee_identity_mismatch',
+        'Verified Cloudflare Access identity does not match the device employee binding',
+      );
+    }
+    cfIdentityIssuer = claims.iss;
+    cfIdentitySubject = claims.sub;
+  }
+
+  await env.DB.prepare(
+    `UPDATE devices
+     SET cf_device_id = ?,
+         cf_identity_issuer = COALESCE(?, cf_identity_issuer),
+         cf_identity_subject = COALESCE(?, cf_identity_subject)
+     WHERE id = ? AND org_id = ?`,
+  )
+    .bind(
+      cfDeviceId,
+      cfIdentityIssuer,
+      cfIdentitySubject,
+      deviceId,
+      organization.id,
+    )
+    .run();
+
+  return handleGetDevice(request, env, deviceId, authOptions);
 }

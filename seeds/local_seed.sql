@@ -82,3 +82,7 @@ INSERT OR IGNORE INTO zones (id, org_id, name, facility, sensitivity_level, stat
 INSERT OR IGNORE INTO employee_zone_access (org_id, employee_id, zone_id, access_level, status, granted_by, expires_at, created_at, updated_at) VALUES
   ('org-northstar', 'emp-101', 'zone-ns-cryo', 'entry', 'active', 'adm-alice', NULL, 1764547200, 1764547200),
   ('org-meridian', 'emp-201', 'zone-md-sub', 'entry', 'active', 'adm-elena-single', NULL, 1764547200, 1764547200);
+
+INSERT OR IGNORE INTO employee_external_identities (id, org_id, employee_id, external_issuer, external_subject, created_at) VALUES
+  ('empext-101-cf', 'org-northstar', 'emp-101', 'https://aegisgate-test.cloudflareaccess.com', 'cf-sub-emp-dana-101', 1764547200),
+  ('empext-201-cf', 'org-meridian', 'emp-201', 'https://aegisgate-test.cloudflareaccess.com', 'cf-sub-emp-noah-201', 1764547200);

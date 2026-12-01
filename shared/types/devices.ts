@@ -31,6 +31,9 @@ export interface DeviceRecord {
   platform: DevicePlatform;
   publicKeyJwk: EcP256PublicJwk;
   keyFingerprint: string;
+  cfDeviceId: string | null;
+  cfIdentityIssuer: string | null;
+  cfIdentitySubject: string | null;
   trustStatus: DeviceTrustStatus;
   attestationKind: DeviceAttestationKind;
   enrolledBy: string;

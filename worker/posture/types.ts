@@ -30,6 +30,16 @@ export interface PostureProviderResult {
   observedAt: number;
   expiresAt: number;
   checks: PostureCheckObservation[];
+  overrideReasonCode?: string;
+}
+
+export interface DevicePostureBindingContext {
+  employeeId: string;
+  employeeEmail: string;
+  employeeExternalIdentities: Array<{ issuer: string; subject: string }>;
+  cfDeviceId: string | null;
+  cfIdentityIssuer: string | null;
+  cfIdentitySubject: string | null;
 }
 
 export interface PostureCollectionContext {
@@ -38,7 +48,13 @@ export interface PostureCollectionContext {
   orgId: string;
   deviceId: string;
   authenticatedEmail: string;
+  callerIdentity: {
+    issuer: string;
+    subject: string;
+  };
   authMethod: 'cloudflare_access' | 'development_token';
+  deviceBinding: DevicePostureBindingContext;
+  deviceAccessJwt?: string;
   simulatedInput?: SimulatedPostureInput;
   fetcher?: typeof fetch;
   nowMs?: number;

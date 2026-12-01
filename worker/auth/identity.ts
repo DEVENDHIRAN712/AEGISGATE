@@ -9,6 +9,10 @@ import { AuthError } from './jwt';
 
 export interface ResolvedAdminContext {
   authMethod: AuthMethod;
+  externalIdentity: {
+    issuer: string;
+    subject: string;
+  };
   administrator: {
     id: string;
     email: string;
@@ -161,6 +165,10 @@ export async function resolveAdministratorContext(
 
   return {
     authMethod: identity.authMethod,
+    externalIdentity: {
+      issuer,
+      subject,
+    },
     administrator: {
       id: admin.id,
       email: verifiedEmail,

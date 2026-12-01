@@ -2,7 +2,10 @@ import type {
   PostureCheckType,
   PostureStatus,
 } from '../../shared/types/posture';
-import { normalizeTeamDomain } from '../auth/cfAccess';
+import {
+  normalizeTeamDomain,
+  verifyCloudflareAccessJwt,
+} from '../auth/cfAccess';
 import { AuthError } from '../auth/jwt';
 import { HttpError } from '../utils/http';
 import {
@@ -12,6 +15,34 @@ import {
   type PostureProvider,
   type PostureProviderResult,
 } from './types';
+
+const UNKNOWN_CHECK_TYPES: PostureCheckType[] = [
+  'warp_connected',
+  'disk_encryption',
+  'firewall',
+  'os_compliance',
+];
+
+function buildUnknownPostureResult(
+  nowSec: number,
+  overrideReasonCode: string,
+  sourceDetail: string,
+): PostureProviderResult {
+  const expiresAt = nowSec + DEFAULT_POSTURE_TTL_SEC;
+  return {
+    provider: 'cloudflare_access',
+    observedAt: nowSec,
+    expiresAt,
+    overrideReasonCode,
+    checks: UNKNOWN_CHECK_TYPES.map((checkType) => ({
+      checkType,
+      result: 'UNKNOWN',
+      observedAt: nowSec,
+      expiresAt,
+      sourceDetail,
+    })),
+  };
+}
 
 interface CfPostureRule {
   type?: unknown;
@@ -143,7 +174,41 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
   async collectPosture(
     ctx: PostureCollectionContext,
   ): Promise<PostureProviderResult> {
-    if (ctx.authMethod !== 'cloudflare_access') {
+    const teamOrigin = normalizeTeamDomain(ctx.env.CF_ACCESS_TEAM_DOMAIN);
+    const nowSec = Math.floor((ctx.nowMs ?? Date.now()) / 1000);
+
+    const explicitDeviceJwt =
+      ctx.deviceAccessJwt?.trim() ||
+      ctx.request.headers.get('X-Device-Access-Jwt')?.trim() ||
+      undefined;
+
+    let accessToken: string;
+    let sessionIssuer: string;
+    let sessionSubject: string;
+
+    if (explicitDeviceJwt) {
+      const deviceClaims = await verifyCloudflareAccessJwt(explicitDeviceJwt, {
+        teamDomain: ctx.env.CF_ACCESS_TEAM_DOMAIN,
+        audience: ctx.env.CF_ACCESS_AUD,
+        fetcher: ctx.fetcher,
+        nowMs: ctx.nowMs,
+      });
+      accessToken = explicitDeviceJwt;
+      sessionIssuer = deviceClaims.iss;
+      sessionSubject = deviceClaims.sub;
+    } else if (ctx.authMethod === 'cloudflare_access') {
+      const callerToken = extractAccessTokenFromRequest(ctx.request);
+      if (!callerToken) {
+        throw new AuthError(
+          401,
+          'missing_access_session_token',
+          'Missing Cloudflare Access assertion for identity posture lookup',
+        );
+      }
+      accessToken = callerToken;
+      sessionIssuer = ctx.callerIdentity.issuer;
+      sessionSubject = ctx.callerIdentity.subject;
+    } else {
       throw new AuthError(
         403,
         'posture_auth_context_invalid',
@@ -151,13 +216,38 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       );
     }
 
-    const teamOrigin = normalizeTeamDomain(ctx.env.CF_ACCESS_TEAM_DOMAIN);
-    const accessToken = extractAccessTokenFromRequest(ctx.request);
-    if (!accessToken) {
-      throw new AuthError(
-        401,
-        'missing_access_session_token',
-        'Missing Cloudflare Access assertion for identity posture lookup',
+    // Bind posture session strictly to target employee (issuer + subject) rather than admin email.
+    if (ctx.deviceBinding.employeeExternalIdentities.length === 0) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_employee_identity_unbound',
+        'Target employee has no verified external (issuer, subject) binding',
+      );
+    }
+
+    const matchesEmployee = ctx.deviceBinding.employeeExternalIdentities.some(
+      (ext) =>
+        ext.issuer === sessionIssuer && ext.subject === sessionSubject,
+    );
+    const matchesDevicePinnedIdentity =
+      (!ctx.deviceBinding.cfIdentityIssuer ||
+        ctx.deviceBinding.cfIdentityIssuer === sessionIssuer) &&
+      (!ctx.deviceBinding.cfIdentitySubject ||
+        ctx.deviceBinding.cfIdentitySubject === sessionSubject);
+
+    if (!matchesEmployee || !matchesDevicePinnedIdentity) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_admin_session_mismatch',
+        'Verified Cloudflare Access session identity does not match device owner employee',
+      );
+    }
+
+    if (!ctx.deviceBinding.cfDeviceId) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_device_identity_unbound',
+        'Registered device has no verified Cloudflare device ID binding',
       );
     }
 
@@ -206,18 +296,27 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       );
     }
 
+    const reportedDeviceId =
+      typeof payload.device_id === 'string' ? payload.device_id.trim() : '';
+    if (!reportedDeviceId || reportedDeviceId !== ctx.deviceBinding.cfDeviceId) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_device_identity_mismatch',
+        'Cloudflare Access device_id missing or mismatched against bound device identity',
+      );
+    }
+
     if (typeof payload.email === 'string' && payload.email.trim()) {
       const identityEmail = payload.email.trim().toLowerCase();
-      if (identityEmail !== ctx.authenticatedEmail.toLowerCase()) {
-        throw new AuthError(
-          403,
-          'posture_identity_mismatch',
-          'Cloudflare Access identity posture email does not match authenticated session',
+      if (identityEmail !== ctx.deviceBinding.employeeEmail.toLowerCase()) {
+        return buildUnknownPostureResult(
+          nowSec,
+          'posture_employee_email_mismatch',
+          'Cloudflare Access get-identity email does not match device owner employee',
         );
       }
     }
 
-    const nowSec = Math.floor((ctx.nowMs ?? Date.now()) / 1000);
     const rulesList =
       payload.devicePosture && typeof payload.devicePosture === 'object'
         ? Object.values(payload.devicePosture)

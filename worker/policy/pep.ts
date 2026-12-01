@@ -5,16 +5,20 @@ import type { AuthMiddlewareOptions } from '../auth/middleware';
 import { verifySignedDeviceRequest } from '../devices/requestAuth';
 import type { Env } from '../env';
 import { assertNoForgedPostureHeaders } from '../posture/engine';
+import {
+  classifySecurityEventSeverity,
+  recordSecurityEvent,
+} from '../security/events';
 import { HttpError, optionalString, requireNonEmptyString } from '../utils/http';
 import { evaluateZeroTrustPolicy } from './pdp';
 
 /**
  * Policy Enforcement Point (PEP):
  * 1. Authenticates caller and verifies active organization + 'access:evaluate'.
- * 2. Rejects forged client posture headers.
+ * 2. Rejects forged client posture headers (persisting security event once org context is verified).
  * 3. Verifies cryptographic ECDSA P-256 device proof + RiskWindowDO replay nonce.
  * 4. Invokes PDP with verified context only (never client-supplied claims).
- * 5. Enforces ALLOW (200) vs DENY (403) without unlocking simulated doors in Phase 6.
+ * 5. Persists authenticated PEP denials in D1 security_events and fails closed.
  */
 export async function enforceAccessEvaluation(
   request: Request,
@@ -24,15 +28,23 @@ export async function enforceAccessEvaluation(
   const nowMs = authOptions?.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
-  try {
-    assertNoForgedPostureHeaders(request);
+  let verifiedOrgId: string | null = null;
+  let verifiedAdminId: string | null = null;
+  let verifiedEmployeeId: string | null = null;
+  let verifiedDeviceId: string | null = null;
+  let parsedZoneId: string | null = null;
 
+  try {
     const { adminContext, organization } = await authorize(
       request,
       env,
       'access:evaluate',
       authOptions,
     );
+    verifiedOrgId = organization.id;
+    verifiedAdminId = adminContext.administrator.id;
+
+    assertNoForgedPostureHeaders(request);
 
     const { device, rawBodyBytes } = await verifySignedDeviceRequest(
       request,
@@ -40,6 +52,8 @@ export async function enforceAccessEvaluation(
       organization.id,
       { nowMs },
     );
+    verifiedEmployeeId = device.employeeId;
+    verifiedDeviceId = device.deviceId;
 
     let bodyObj: Record<string, unknown>;
     try {
@@ -59,6 +73,8 @@ export async function enforceAccessEvaluation(
         'Request body must be a valid JSON object',
       );
     }
+
+    parsedZoneId = optionalString(bodyObj, 'zoneId', 128) ?? null;
 
     // Never allow client-supplied identity/org overrides against verified device & org context
     const claimedEmployeeId = optionalString(bodyObj, 'employeeId', 128);
@@ -112,15 +128,40 @@ export async function enforceAccessEvaluation(
     }
 
     if (err instanceof AuthError) {
+      const decisionId = `dec-${crypto.randomUUID()}`;
+      // Persist security events ONLY after caller authentication + org context succeeded,
+      // so unauthenticated traffic cannot pollute tenant audit/risk pipelines.
+      if (verifiedOrgId) {
+        const headerDeviceId =
+          verifiedDeviceId ?? request.headers.get('X-Device-Id')?.trim() ?? null;
+        try {
+          await recordSecurityEvent(env.DB, {
+            orgId: verifiedOrgId,
+            actorAdminId: verifiedAdminId,
+            employeeId: verifiedEmployeeId,
+            deviceId: headerDeviceId,
+            zoneId: parsedZoneId,
+            eventType: 'pep_enforcement_denial',
+            severity: classifySecurityEventSeverity(err.code),
+            reasonCode: err.code,
+            detail: err.message,
+            decisionId,
+            createdAtSec: nowSec,
+          });
+        } catch {
+          // Never mask fail-closed denial if security_events insert fails
+        }
+      }
+
       // Fail closed with sanitized PEP decision payload
       const denied: PolicyDecisionResponse = {
-        decisionId: `dec-${crypto.randomUUID()}`,
+        decisionId,
         decision: 'DENY',
         decidedAt: nowSec,
-        orgId: 'restricted',
-        actorAdminId: null,
-        subjectEmployeeId: null,
-        zoneId: null,
+        orgId: verifiedOrgId ?? 'restricted',
+        actorAdminId: verifiedAdminId,
+        subjectEmployeeId: verifiedEmployeeId,
+        zoneId: parsedZoneId,
         requestedAction: 'unknown',
         policyId: null,
         policyVersion: null,

@@ -275,106 +275,7 @@ export async function evaluateZeroTrustPolicy(
       });
     }
 
-    // 2. Select highest-priority active, non-expired policy for zone/org
-    const policiesRes = await env.DB.prepare(
-      `SELECT id, org_id, name, version, zone_id, required_role_id,
-              required_permission, require_zone_access_grant,
-              required_posture_checks_json, allowed_hours_json,
-              max_risk_score, priority, status, effective_from, expires_at
-       FROM policies
-       WHERE org_id = ?
-         AND status = 'active'
-         AND (zone_id = ? OR zone_id IS NULL)
-       ORDER BY
-        priority ASC,
-        CASE WHEN zone_id = ? THEN 0 ELSE 1 END ASC,
-        version DESC,
-        created_at ASC,
-        id ASC`,
-    )
-      .bind(input.orgId, input.zoneId, input.zoneId)
-      .all<PolicyRow>();
-
-    const activeCandidates = policiesRes.results ?? [];
-    let sawExpiredOrFuturePolicy = false;
-    let matchedPolicy: PolicyRow | undefined;
-
-    for (const candidate of activeCandidates) {
-      if (
-        candidate.effective_from !== null &&
-        nowSec < candidate.effective_from
-      ) {
-        sawExpiredOrFuturePolicy = true;
-        continue;
-      }
-      if (candidate.expires_at !== null && nowSec >= candidate.expires_at) {
-        sawExpiredOrFuturePolicy = true;
-        continue;
-      }
-      matchedPolicy = candidate;
-      break;
-    }
-
-    if (!matchedPolicy) {
-      const code = sawExpiredOrFuturePolicy
-        ? 'policy_expired'
-        : 'no_active_policy';
-      conditions.push({
-        condition: 'active_policy_matched',
-        passed: false,
-        detail: sawExpiredOrFuturePolicy
-          ? 'Matching policy has expired or is not yet effective'
-          : 'No active policy governs the target zone',
-      });
-      reasonCodes.push(code);
-
-      const explanation = `Access denied: ${reasonCodes.join(', ')}.`;
-      await persistDecision(env.DB, {
-        decisionId,
-        orgId: input.orgId,
-        actorAdminId,
-        employeeId: input.employeeId,
-        deviceId: input.deviceId,
-        zoneId: input.zoneId,
-        requestedAction: input.requestedAction,
-        policyId: null,
-        policyVersion: null,
-        riskAssessmentId: null,
-        riskScore: null,
-        decision: 'DENY',
-        reasonCodes,
-        conditions,
-        explanation,
-        decidedAt: nowSec,
-      });
-
-      return {
-        decisionId,
-        decision: 'DENY',
-        decidedAt: nowSec,
-        orgId: input.orgId,
-        actorAdminId,
-        subjectEmployeeId: input.employeeId,
-        zoneId: input.zoneId,
-        requestedAction: input.requestedAction,
-        policyId: null,
-        policyVersion: null,
-        riskAssessmentId: null,
-        riskScore: null,
-        evaluatedConditions: conditions,
-        reasonCodes,
-        explanation,
-        enforcementAction: 'NONE_PHASE_6',
-      };
-    }
-
-    conditions.push({
-      condition: 'active_policy_matched',
-      passed: true,
-      detail: `Matched policy '${matchedPolicy.name}' v${matchedPolicy.version} (priority ${matchedPolicy.priority})`,
-    });
-
-    // 3. Operational Role, Permission & Zone Access evaluation
+    // 2. Load employee roles/permissions and select action-matched policies
     const rolesRes = await env.DB.prepare(
       `SELECT er.role_id, p.resource_action
        FROM employee_roles er
@@ -394,121 +295,257 @@ export async function evaluateZeroTrustPolicy(
       if (r.resource_action) heldPerms.add(r.resource_action);
     }
 
-    if (matchedPolicy.required_role_id) {
-      const hasRole = heldRoleIds.has(matchedPolicy.required_role_id);
+    // F3: Match requestedAction strictly and prioritize zone-specific policies over org-wide defaults.
+    const policiesRes = await env.DB.prepare(
+      `SELECT id, org_id, name, version, zone_id, required_role_id,
+              required_permission, require_zone_access_grant,
+              required_posture_checks_json, allowed_hours_json,
+              max_risk_score, priority, status, effective_from, expires_at
+       FROM policies
+       WHERE org_id = ?
+         AND status = 'active'
+         AND required_permission = ?
+         AND (zone_id = ? OR zone_id IS NULL)
+       ORDER BY
+        CASE WHEN zone_id = ? THEN 0 ELSE 1 END ASC,
+        priority ASC,
+        version DESC,
+        created_at ASC,
+        id ASC`,
+    )
+      .bind(input.orgId, input.requestedAction, input.zoneId, input.zoneId)
+      .all<PolicyRow>();
+
+    const allMatchedCandidates = policiesRes.results ?? [];
+    const zoneCandidates = allMatchedCandidates.filter(
+      (p) => p.zone_id === input.zoneId,
+    );
+    const orgWideCandidates = allMatchedCandidates.filter(
+      (p) => p.zone_id === null,
+    );
+    // Zone-specific tier overrides org-wide defaults; prevent expired strict zone policies
+    // from silently falling through to weaker zone or org-wide defaults.
+    const governingCandidates =
+      zoneCandidates.length > 0 ? zoneCandidates : orgWideCandidates;
+
+    const expiredOrFuturePolicy = governingCandidates.find(
+      (candidate) =>
+        (candidate.effective_from !== null &&
+          nowSec < candidate.effective_from) ||
+        (candidate.expires_at !== null && nowSec >= candidate.expires_at),
+    );
+
+    if (governingCandidates.length === 0 || expiredOrFuturePolicy) {
+      if (governingCandidates.length === 0 && !heldPerms.has(input.requestedAction)) {
+        conditions.push({
+          condition: 'operational_permission_satisfied',
+          passed: false,
+          detail: `Employee lacks requested operational permission '${input.requestedAction}'`,
+        });
+        reasonCodes.push('missing_operational_permission');
+      }
+
+      const code = expiredOrFuturePolicy ? 'policy_expired' : 'no_active_policy';
       conditions.push({
-        condition: 'operational_role_satisfied',
-        passed: hasRole,
-        detail: hasRole
-          ? 'Employee holds required operational role'
-          : 'Employee lacks required operational role',
+        condition: 'active_policy_matched',
+        passed: false,
+        detail: expiredOrFuturePolicy
+          ? `Governing policy '${expiredOrFuturePolicy.name}' v${expiredOrFuturePolicy.version} has expired or is not yet effective`
+          : `No active policy governs action '${input.requestedAction}' on the target zone`,
       });
-      if (!hasRole) reasonCodes.push('missing_required_role');
+      reasonCodes.push(code);
+
+      const explanation = `Access denied: ${reasonCodes.join(', ')}.`;
+      await persistDecision(env.DB, {
+        decisionId,
+        orgId: input.orgId,
+        actorAdminId,
+        employeeId: input.employeeId,
+        deviceId: input.deviceId,
+        zoneId: input.zoneId,
+        requestedAction: input.requestedAction,
+        policyId: expiredOrFuturePolicy?.id ?? null,
+        policyVersion: expiredOrFuturePolicy?.version ?? null,
+        riskAssessmentId: null,
+        riskScore: null,
+        decision: 'DENY',
+        reasonCodes,
+        conditions,
+        explanation,
+        decidedAt: nowSec,
+      });
+
+      return {
+        decisionId,
+        decision: 'DENY',
+        decidedAt: nowSec,
+        orgId: input.orgId,
+        actorAdminId,
+        subjectEmployeeId: input.employeeId,
+        zoneId: input.zoneId,
+        requestedAction: input.requestedAction,
+        policyId: expiredOrFuturePolicy?.id ?? null,
+        policyVersion: expiredOrFuturePolicy?.version ?? null,
+        riskAssessmentId: null,
+        riskScore: null,
+        evaluatedConditions: conditions,
+        reasonCodes,
+        explanation,
+        enforcementAction: 'NONE_PHASE_6',
+      };
     }
 
-    const hasPerm =
-      heldPerms.has(matchedPolicy.required_permission) &&
-      heldPerms.has(input.requestedAction);
-    conditions.push({
-      condition: 'operational_permission_satisfied',
-      passed: hasPerm,
-      detail: hasPerm
-        ? `Employee holds '${input.requestedAction}' and policy requirement '${matchedPolicy.required_permission}'`
-        : `Missing required operational permission ('${input.requestedAction}' / '${matchedPolicy.required_permission}')`,
-    });
-    if (!hasPerm) reasonCodes.push('missing_operational_permission');
+    // 3. Shared RBAC grant, posture, and per-policy evaluation (explicit deny-overrides)
+    const zoneGrantRow = await env.DB.prepare(
+      `SELECT status, expires_at
+       FROM employee_zone_access
+       WHERE org_id = ? AND employee_id = ? AND zone_id = ?
+       LIMIT 1`,
+    )
+      .bind(input.orgId, input.employeeId, input.zoneId)
+      .first<{ status: string; expires_at: number | null }>();
 
-    if (matchedPolicy.require_zone_access_grant === 1) {
-      const zoneGrant = await env.DB.prepare(
-        `SELECT status, expires_at
-         FROM employee_zone_access
-         WHERE org_id = ? AND employee_id = ? AND zone_id = ?
-         LIMIT 1`,
-      )
-        .bind(input.orgId, input.employeeId, input.zoneId)
-        .first<{ status: string; expires_at: number | null }>();
-
-      const grantValid =
-        zoneGrant !== null &&
-        zoneGrant.status === 'active' &&
-        (zoneGrant.expires_at === null || zoneGrant.expires_at > nowSec);
-
-      conditions.push({
-        condition: 'zone_access_grant',
-        passed: grantValid,
-        detail: grantValid
-          ? 'Active employee-zone access grant verified'
-          : 'No active zone access grant for employee',
-      });
-      if (!grantValid) reasonCodes.push('missing_zone_access');
-    }
-
-    // 4. Device Posture verification (reusing Phase 5 inspectDevicePosture)
     const postureInspect = await inspectDevicePosture(
       env.DB,
       input.orgId,
       input.deviceId,
       nowMs,
     );
-    const requiredChecks = JSON.parse(
-      matchedPolicy.required_posture_checks_json,
-    ) as PostureCheckType[];
 
-    if (postureInspect.latestEvaluation === null) {
-      conditions.push({
-        condition: 'device_posture_compliant',
-        passed: false,
-        detail: 'No device posture evaluation recorded',
-      });
-      reasonCodes.push('posture_unknown');
-    } else if (postureInspect.isStale) {
-      conditions.push({
-        condition: 'device_posture_compliant',
-        passed: false,
-        detail: 'Latest device posture evaluation is stale or expired',
-      });
-      reasonCodes.push('posture_stale');
-    } else {
-      const checkMap = new Map(
-        postureInspect.latestEvaluation.checks.map((c) => [
-          c.checkType,
-          c.evaluationStatus,
-        ]),
-      );
-      let posturePassed = true;
-      for (const reqCheck of requiredChecks) {
-        const status = checkMap.get(reqCheck) ?? 'UNKNOWN';
-        if (status !== 'PASS') {
-          posturePassed = false;
-          if (status === 'FAIL') reasonCodes.push(`posture_failed_${reqCheck}`);
-          else if (status === 'STALE') reasonCodes.push(`posture_stale_${reqCheck}`);
-          else reasonCodes.push(`posture_unknown_${reqCheck}`);
-        }
-      }
-      conditions.push({
-        condition: 'device_posture_compliant',
-        passed: posturePassed,
-        detail: posturePassed
-          ? `All required posture checks passed (${requiredChecks.join(', ')})`
-          : `Device posture failed/stale/unknown (effective=${postureInspect.effectiveStatus})`,
-      });
+    interface EvaluatedCandidate {
+      policy: PolicyRow;
+      conditions: EvaluatedCondition[];
+      reasons: string[];
+      outsideAllowedHours: boolean;
     }
 
-    // 5. Access Time Restrictions
-    const timeCheck = isWithinAllowedHours(
-      matchedPolicy.allowed_hours_json,
-      nowMs,
-    );
-    conditions.push({
-      condition: 'access_time_window',
-      passed: timeCheck.passed,
-      detail: timeCheck.detail,
-    });
-    if (!timeCheck.passed) reasonCodes.push('outside_allowed_hours');
+    const evaluatedCandidates: EvaluatedCandidate[] = governingCandidates.map(
+      (candidate) => {
+        const polConditions: EvaluatedCondition[] = [
+          {
+            condition: 'active_policy_matched',
+            passed: true,
+            detail: `Matched policy '${candidate.name}' v${candidate.version} (priority ${candidate.priority}, scope ${candidate.zone_id ? 'zone' : 'org'})`,
+          },
+        ];
+        const polReasons: string[] = [];
 
-    // 6. Adaptive Risk Assessment (Phase 7)
-    // Risk never overrides an existing mandatory DENY; high/critical risk beyond policy threshold denies.
+        if (candidate.required_role_id) {
+          const hasRole = heldRoleIds.has(candidate.required_role_id);
+          polConditions.push({
+            condition: 'operational_role_satisfied',
+            passed: hasRole,
+            detail: hasRole
+              ? 'Employee holds required operational role'
+              : 'Employee lacks required operational role',
+          });
+          if (!hasRole) polReasons.push('missing_required_role');
+        }
+
+        const hasPerm =
+          heldPerms.has(candidate.required_permission) &&
+          heldPerms.has(input.requestedAction);
+        polConditions.push({
+          condition: 'operational_permission_satisfied',
+          passed: hasPerm,
+          detail: hasPerm
+            ? `Employee holds '${input.requestedAction}' and policy requirement '${candidate.required_permission}'`
+            : `Missing required operational permission ('${input.requestedAction}' / '${candidate.required_permission}')`,
+        });
+        if (!hasPerm) polReasons.push('missing_operational_permission');
+
+        if (candidate.require_zone_access_grant === 1) {
+          const grantValid =
+            zoneGrantRow !== null &&
+            zoneGrantRow.status === 'active' &&
+            (zoneGrantRow.expires_at === null ||
+              zoneGrantRow.expires_at > nowSec);
+
+          polConditions.push({
+            condition: 'zone_access_grant',
+            passed: grantValid,
+            detail: grantValid
+              ? 'Active employee-zone access grant verified'
+              : 'No active zone access grant for employee',
+          });
+          if (!grantValid) polReasons.push('missing_zone_access');
+        }
+
+        const requiredChecks = JSON.parse(
+          candidate.required_posture_checks_json,
+        ) as PostureCheckType[];
+
+        if (postureInspect.latestEvaluation === null) {
+          polConditions.push({
+            condition: 'device_posture_compliant',
+            passed: false,
+            detail: 'No device posture evaluation recorded',
+          });
+          polReasons.push('posture_unknown');
+        } else if (postureInspect.isStale) {
+          polConditions.push({
+            condition: 'device_posture_compliant',
+            passed: false,
+            detail: 'Latest device posture evaluation is stale or expired',
+          });
+          polReasons.push('posture_stale');
+        } else {
+          const checkMap = new Map(
+            postureInspect.latestEvaluation.checks.map((c) => [
+              c.checkType,
+              c.evaluationStatus,
+            ]),
+          );
+          let posturePassed = true;
+          for (const reqCheck of requiredChecks) {
+            const status = checkMap.get(reqCheck) ?? 'UNKNOWN';
+            if (status !== 'PASS') {
+              posturePassed = false;
+              if (status === 'FAIL') {
+                polReasons.push(`posture_failed_${reqCheck}`);
+              } else if (status === 'STALE') {
+                polReasons.push(`posture_stale_${reqCheck}`);
+              } else {
+                polReasons.push(`posture_unknown_${reqCheck}`);
+              }
+            }
+          }
+          polConditions.push({
+            condition: 'device_posture_compliant',
+            passed: posturePassed,
+            detail: posturePassed
+              ? `All required posture checks passed (${requiredChecks.join(', ')})`
+              : `Device posture failed/stale/unknown (effective=${postureInspect.effectiveStatus})`,
+          });
+        }
+
+        const timeCheck = isWithinAllowedHours(
+          candidate.allowed_hours_json,
+          nowMs,
+        );
+        polConditions.push({
+          condition: 'access_time_window',
+          passed: timeCheck.passed,
+          detail: timeCheck.detail,
+        });
+        if (!timeCheck.passed) polReasons.push('outside_allowed_hours');
+
+        return {
+          policy: candidate,
+          conditions: polConditions,
+          reasons: polReasons,
+          outsideAllowedHours: !timeCheck.passed,
+        };
+      },
+    );
+
+    const anyOutsideAllowedHours = evaluatedCandidates.some(
+      (c) => c.outsideAllowedHours,
+    );
+
+    // 6. Adaptive Risk Assessment (Phase 7 + Batch A F2 fail-closed & F4 atomic reserve)
     const riskAssessment = await assessAccessRisk(env, {
+      attemptEventId: decisionId,
       orgId: input.orgId,
       employeeId: input.employeeId,
       deviceId: input.deviceId,
@@ -516,19 +553,52 @@ export async function evaluateZeroTrustPolicy(
       zoneSensitivity: zoneRow?.sensitivity_level ?? 3,
       deviceTrusted: deviceOwnedByEmployee,
       postureStatus: postureInspect.effectiveStatus,
-      outsideAllowedHours: !timeCheck.passed,
+      outsideAllowedHours: anyOutsideAllowedHours,
       nowMs,
     });
 
-    const maxRiskScore = matchedPolicy.max_risk_score ?? 59;
-    const riskPassed = riskAssessment.riskScore <= maxRiskScore;
-    conditions.push({
-      condition: 'adaptive_risk_threshold',
-      passed: riskPassed,
-      detail: `Risk score ${riskAssessment.riskScore} (${riskAssessment.classification}) vs maxRiskScore ${maxRiskScore}; signals=[${riskAssessment.reasonCodes.join(',')}]`,
-    });
-    if (!riskPassed) {
-      reasonCodes.push('risk_threshold_exceeded');
+    const riskDependencyError =
+      riskAssessment.reasonCodes.includes('risk_dependency_error');
+
+    for (const ev of evaluatedCandidates) {
+      const maxRiskScore = ev.policy.max_risk_score ?? 59;
+      const riskPassed =
+        !riskDependencyError && riskAssessment.riskScore <= maxRiskScore;
+      ev.conditions.push({
+        condition: 'adaptive_risk_threshold',
+        passed: riskPassed,
+        detail: riskDependencyError
+          ? `Risk dependency error triggered mandatory fail-closed denial (${riskAssessment.reasonCodes.join(',')})`
+          : `Risk score ${riskAssessment.riskScore} (${riskAssessment.classification}) vs maxRiskScore ${maxRiskScore}; signals=[${riskAssessment.reasonCodes.join(',')}]`,
+      });
+      if (riskDependencyError) {
+        ev.reasons.push('risk_dependency_error');
+      }
+      if (riskAssessment.riskScore > maxRiskScore) {
+        ev.reasons.push('risk_threshold_exceeded');
+      }
+    }
+
+    // Explicit deny-overrides across all applicable governing policies
+    const denyingCandidates = evaluatedCandidates.filter(
+      (c) => c.reasons.length > 0 || reasonCodes.length > 0,
+    );
+    const denyingByPolicyOnly = evaluatedCandidates.filter(
+      (c) => c.reasons.length > 0,
+    );
+    const primaryEval =
+      denyingByPolicyOnly[0] ?? denyingCandidates[0] ?? evaluatedCandidates[0];
+    const matchedPolicy = primaryEval.policy;
+
+    for (const c of primaryEval.conditions) {
+      conditions.push(c);
+    }
+    for (const ev of evaluatedCandidates) {
+      for (const r of ev.reasons) {
+        if (!reasonCodes.includes(r)) {
+          reasonCodes.push(r);
+        }
+      }
     }
 
     const finalDecision: PolicyDecisionResult =
@@ -537,13 +607,13 @@ export async function evaluateZeroTrustPolicy(
       reasonCodes.push('policy_allow');
     }
 
-    // Record outcome idempotently in RiskWindowDO (keyed by unique decisionId)
+    // Finalize atomic risk attempt with its ALLOW/DENY outcome
     try {
       const riskDoId = env.RISK_WINDOW.idFromName(
         `risk:${input.orgId}:${input.employeeId}`,
       );
       const riskStub = env.RISK_WINDOW.get(riskDoId);
-      await riskStub.recordRiskEvent({
+      await riskStub.finalizeRiskEvent({
         eventId: decisionId,
         orgId: input.orgId,
         employeeId: input.employeeId,

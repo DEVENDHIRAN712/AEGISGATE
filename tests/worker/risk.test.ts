@@ -8,6 +8,7 @@ import migration0005 from '../../migrations/0005_device_posture.sql?raw';
 import migration0006 from '../../migrations/0006_zero_trust_policies.sql?raw';
 import migration0007 from '../../migrations/0007_decision_actor_audit.sql?raw';
 import migration0008 from '../../migrations/0008_adaptive_risk.sql?raw';
+import migration0009 from '../../migrations/0009_security_batch_a.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type {
   DeviceRecord,
@@ -197,9 +198,15 @@ describe('Phase 7: Adaptive Risk Intelligence Engine', () => {
       'cf-sub-alice-001',
       nowMs,
     );
+    const deviceJwt = await adminToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      nowMs,
+    );
     const nowIso = new Date(nowMs).toISOString();
     getIdentityBody = {
-      email: 'alice.vance@northstar.example',
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-risk-dev-001',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true, timestamp: nowIso },
@@ -211,7 +218,7 @@ describe('Phase 7: Adaptive Risk Intelligence Engine', () => {
     const res = await callApi('POST', '/api/posture/evaluate', token, {
       orgId: 'org-northstar',
       nowMs,
-      body: { deviceId },
+      body: { deviceId, deviceAccessJwt: deviceJwt },
     });
     expect(res.status).toBe(200);
   }
@@ -225,6 +232,7 @@ describe('Phase 7: Adaptive Risk Intelligence Engine', () => {
     await applySqlScript(typedEnv.DB, migration0006);
     await applySqlScript(typedEnv.DB, migration0007);
     await applySqlScript(typedEnv.DB, migration0008);
+    await applySqlScript(typedEnv.DB, migration0009);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('risk-key-1');
 
@@ -259,7 +267,12 @@ describe('Phase 7: Adaptive Risk Intelligence Engine', () => {
     const comp = (await (
       await callApi('POST', '/api/devices/enroll/complete', alice, {
         orgId: 'org-northstar',
-        body: { challengeId: ch.challengeId, publicKeyJwk: pubJwk, signature: sig },
+        body: {
+          challengeId: ch.challengeId,
+          publicKeyJwk: pubJwk,
+          signature: sig,
+          cfDeviceId: 'cf-risk-dev-001',
+        },
       })
     ).json()) as { device: DeviceRecord };
     deviceId = comp.device.id;
@@ -418,6 +431,23 @@ describe('Phase 7: Adaptive Risk Intelligence Engine', () => {
   it('never lets LOW risk override mandatory security denials and fails safely on RiskWindowDO error', async () => {
     const futureCleanMs = Date.UTC(2026, 11, 2, 12, 0, 0);
     await setPosture(true, futureCleanMs);
+    const frankOwner = await adminToken(
+      'frank.hale@northstar.example',
+      'cf-sub-frank-005',
+      futureCleanMs,
+    );
+    const lockPolRes = await callApi('POST', '/api/policies', frankOwner, {
+      orgId: 'org-northstar',
+      nowMs: futureCleanMs,
+      body: {
+        name: 'Cryo Lockdown Risk Policy',
+        zoneId: 'zone-ns-cryo',
+        requiredPermission: 'zone:lockdown',
+        maxRiskScore: 59,
+        priority: 50,
+      },
+    });
+    expect(lockPolRes.status).toBe(201);
 
     // 1. Mandatory denial (missing zone:lockdown permission) still DENYs despite LOW risk (0)
     const mandatoryDeny = await evaluateZeroTrustPolicy(makeTestEnv(), {

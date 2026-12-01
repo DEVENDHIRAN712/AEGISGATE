@@ -17,6 +17,7 @@ export function classifyRiskScore(score: number): RiskClassification {
 }
 
 export interface AssessRiskInput {
+  attemptEventId?: string;
   orgId: string;
   employeeId: string;
   deviceId: string;
@@ -48,11 +49,23 @@ export async function assessAccessRisk(
       `risk:${input.orgId}:${input.employeeId}`,
     );
     const riskStub = env.RISK_WINDOW.get(riskDoId);
-    windowSnapshot = await riskStub.getRiskWindowSnapshot(
-      input.orgId,
-      input.employeeId,
-      nowMs,
-    );
+    if (input.attemptEventId) {
+      const reserved = await riskStub.reserveRiskAttempt({
+        eventId: input.attemptEventId,
+        orgId: input.orgId,
+        employeeId: input.employeeId,
+        deviceId: input.deviceId,
+        zoneId: input.zoneId,
+        nowMs,
+      });
+      windowSnapshot = reserved.snapshot;
+    } else {
+      windowSnapshot = await riskStub.getRiskWindowSnapshot(
+        input.orgId,
+        input.employeeId,
+        nowMs,
+      );
+    }
   } catch {
     dependencyFailed = true;
   }
