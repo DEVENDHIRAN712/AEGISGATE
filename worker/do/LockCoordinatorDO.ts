@@ -31,6 +31,9 @@ interface CommandLogRow extends Record<string, SqlStorageValue> {
   resulting_state: LockTwinState;
   reason_code: string;
   decision_id: string | null;
+  request_fingerprint: string | null;
+  command_ok: number;
+  relock_at: number | null;
   created_at: number;
 }
 
@@ -44,12 +47,27 @@ interface WsTelemetryAttachment {
 
 export interface LockMutationResult {
   ok: boolean;
+  conflict?: boolean;
+  staleAttempt?: boolean;
   idempotentReplay?: boolean;
   lockTransition: LockTransitionOutcome;
   resultingState: LockTwinState;
   reasonCode: string;
   relockAt: number | null;
   door?: LockLiveStatus;
+}
+
+export interface LockCommandLookupResult {
+  found: boolean;
+  conflict?: boolean;
+  ok?: boolean;
+  lockTransition?: LockTransitionOutcome;
+  resultingState?: LockTwinState;
+  reasonCode?: string;
+  decisionId?: string | null;
+  relockAt?: number | null;
+  door?: LockLiveStatus;
+  error?: string;
 }
 
 function mapDoorStatus(
@@ -123,7 +141,18 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         resulting_state TEXT NOT NULL,
         reason_code TEXT NOT NULL,
         decision_id TEXT,
+        request_fingerprint TEXT,
+        command_ok INTEGER NOT NULL DEFAULT 0,
+        relock_at INTEGER,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS lock_request_fences (
+        request_id TEXT PRIMARY KEY,
+        door_id TEXT NOT NULL,
+        min_generation INTEGER NOT NULL,
+        fence_state TEXT NOT NULL DEFAULT 'ACTIVE',
+        updated_at INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS lock_events_ring (
@@ -138,6 +167,46 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         occurred_at INTEGER NOT NULL
       );
     `);
+    this.ctx.storage.transactionSync(() => {
+      const cmdCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>('PRAGMA table_info(lock_command_log)')
+          .toArray()
+          .map((c) => c.name),
+      );
+      if (!cmdCols.has('request_fingerprint')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE lock_command_log ADD COLUMN request_fingerprint TEXT',
+        );
+      }
+      if (!cmdCols.has('command_ok')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE lock_command_log ADD COLUMN command_ok INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+      if (!cmdCols.has('relock_at')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE lock_command_log ADD COLUMN relock_at INTEGER',
+        );
+      }
+      // Atomic self-healing backfill: preserves legacy unlocks even after an interrupted migration
+      // while leaving all rejected commands (NONE_*) at command_ok = 0.
+      this.ctx.storage.sql.exec(
+        "UPDATE lock_command_log SET command_ok = 1 WHERE transition = 'LOCKED_TO_UNLOCKED' AND command_ok = 0",
+      );
+
+      const fenceCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>('PRAGMA table_info(lock_request_fences)')
+          .toArray()
+          .map((c) => c.name),
+      );
+      if (!fenceCols.has('fence_state')) {
+        this.ctx.storage.sql.exec(
+          "ALTER TABLE lock_request_fences ADD COLUMN fence_state TEXT NOT NULL DEFAULT 'ACTIVE'",
+        );
+      }
+    });
     this.initialized = true;
   }
 
@@ -548,6 +617,8 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     decisionId: string;
     employeeId: string;
     deviceId: string;
+    requestFingerprint: string;
+    attemptGeneration?: number;
     relockTtlSec?: number;
     nowMs?: number;
   }): Promise<LockMutationResult> {
@@ -561,6 +632,21 @@ export class LockCoordinatorDO extends DurableObject<Env> {
           lockTransition: 'NONE_FAILED_SAFE',
           resultingState: 'LOCKED',
           reasonCode: scope.error,
+          relockAt: null,
+        };
+      }
+
+      const cleanFingerprint =
+        typeof input.requestFingerprint === 'string'
+          ? input.requestFingerprint.trim()
+          : '';
+      if (!cleanFingerprint) {
+        return {
+          ok: false,
+          conflict: true,
+          lockTransition: 'NONE_DENIED',
+          resultingState: 'LOCKED',
+          reasonCode: 'missing_request_fingerprint',
           relockAt: null,
         };
       }
@@ -582,13 +668,48 @@ export class LockCoordinatorDO extends DurableObject<Env> {
             input.doorId,
           )
           .toArray()[0];
+
+        const doorMismatch = prev.door_id !== input.doorId;
+        const fpMismatch =
+          prev.request_fingerprint !== null &&
+          prev.request_fingerprint !== cleanFingerprint;
+        if (doorMismatch || fpMismatch) {
+          return {
+            ok: false,
+            conflict: true,
+            lockTransition: 'NONE_DENIED',
+            resultingState: doorRow?.lock_state ?? 'LOCKED',
+            reasonCode: 'request_id_conflict',
+            relockAt: null,
+            door: doorRow
+              ? mapDoorStatus(scope.orgId, scope.zoneId, doorRow)
+              : undefined,
+          };
+        }
+
+        const originalSucceeded =
+          prev.command_ok === 1 && prev.transition === 'LOCKED_TO_UNLOCKED';
+        if (!originalSucceeded) {
+          return {
+            ok: false,
+            idempotentReplay: true,
+            lockTransition: prev.transition,
+            resultingState: prev.resulting_state,
+            reasonCode: prev.reason_code,
+            relockAt: prev.relock_at ?? null,
+            door: doorRow
+              ? mapDoorStatus(scope.orgId, scope.zoneId, doorRow)
+              : undefined,
+          };
+        }
+
         return {
           ok: true,
           idempotentReplay: true,
           lockTransition: 'NONE_DUPLICATE_IDEMPOTENT',
           resultingState: doorRow?.lock_state ?? prev.resulting_state,
           reasonCode: 'idempotent_request_replay',
-          relockAt: doorRow?.relock_at ?? null,
+          relockAt: doorRow?.relock_at ?? prev.relock_at ?? null,
           door: doorRow
             ? mapDoorStatus(scope.orgId, scope.zoneId, doorRow)
             : undefined,
@@ -614,20 +735,60 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       const current = doorRows[0];
       const mappedCurrent = mapDoorStatus(scope.orgId, scope.zoneId, current);
 
+      // Enforce monotonic attempt generation fence before mutating lock state
+      const attemptGen = input.attemptGeneration ?? 1;
+      const fenceRows = this.ctx.storage.sql
+        .exec<{ min_generation: number; door_id: string; fence_state: string }>(
+          'SELECT min_generation, door_id, fence_state FROM lock_request_fences WHERE request_id = ? LIMIT 1',
+          input.requestId,
+        )
+        .toArray();
+      if (fenceRows.length > 0) {
+        if (fenceRows[0].door_id !== input.doorId) {
+          return {
+            ok: false,
+            conflict: true,
+            lockTransition: 'NONE_DENIED',
+            resultingState: current.lock_state,
+            reasonCode: 'request_id_conflict',
+            relockAt: null,
+            door: mappedCurrent,
+          };
+        }
+        if (
+          attemptGen < fenceRows[0].min_generation ||
+          (fenceRows[0].fence_state === 'D1_FAILED' &&
+            attemptGen <= fenceRows[0].min_generation)
+        ) {
+          return {
+            ok: false,
+            staleAttempt: true,
+            lockTransition: 'NONE_DENIED',
+            resultingState: current.lock_state,
+            reasonCode: 'stale_request_attempt_fenced',
+            relockAt: null,
+            door: mappedCurrent,
+          };
+        }
+      }
+
       const recordCmdAndReject = (
         transition: LockTransitionOutcome,
         reasonCode: string,
       ): LockMutationResult => {
         this.ctx.storage.sql.exec(
           `INSERT INTO lock_command_log (
-             request_id, door_id, command_type, transition, resulting_state, reason_code, decision_id, created_at
-           ) VALUES (?, ?, 'UNLOCK', ?, ?, ?, ?, ?)`,
+             request_id, door_id, command_type, transition, resulting_state, reason_code,
+             decision_id, request_fingerprint, command_ok, relock_at, created_at
+           ) VALUES (?, ?, 'UNLOCK', ?, ?, ?, ?, ?, 0, ?, ?)`,
           input.requestId,
           input.doorId,
           transition,
           current.lock_state,
           reasonCode,
           input.decisionId,
+          cleanFingerprint,
+          current.relock_at,
           nowMs,
         );
         return {
@@ -682,11 +843,14 @@ export class LockCoordinatorDO extends DurableObject<Env> {
 
       this.ctx.storage.sql.exec(
         `INSERT INTO lock_command_log (
-           request_id, door_id, command_type, transition, resulting_state, reason_code, decision_id, created_at
-         ) VALUES (?, ?, 'UNLOCK', 'LOCKED_TO_UNLOCKED', 'UNLOCKED', 'authorized_unlock', ?, ?)`,
+           request_id, door_id, command_type, transition, resulting_state, reason_code,
+           decision_id, request_fingerprint, command_ok, relock_at, created_at
+         ) VALUES (?, ?, 'UNLOCK', 'LOCKED_TO_UNLOCKED', 'UNLOCKED', 'authorized_unlock', ?, ?, 1, ?, ?)`,
         input.requestId,
         input.doorId,
         input.decisionId,
+        cleanFingerprint,
+        relockAtMs,
         nowMs,
       );
 
@@ -726,6 +890,299 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         reasonCode: 'authorized_unlock',
         relockAt: relockAtMs,
         door: updatedDoor,
+      };
+    });
+  }
+
+  /**
+   * Establishes the authoritative monotonic generation fence in DO storage
+   * (linearization point for stale-request takeover).
+   * - If the command already executed, returns its outcome instead of fencing.
+   * - If another non-stale recovery already owns an active fence, returns
+   *   `request_in_progress` to prevent concurrent takeovers.
+   * - If a prior fence failed D1 persistence (`D1_FAILED`) or timed out,
+   *   advances `min_generation` monotonically so old generations stay fenced.
+   */
+  async fenceRequestAttempt(input: {
+    orgId: string;
+    zoneId: string;
+    doorId: string;
+    requestId: string;
+    expectedCurrentGeneration?: number;
+    attemptGeneration?: number;
+    staleThresholdMs?: number;
+    requestFingerprint: string;
+    nowMs?: number;
+  }): Promise<{
+    ok: boolean;
+    fenced: boolean;
+    attemptGeneration?: number;
+    existingOutcome?: LockCommandLookupResult;
+    error?: string;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = input.nowMs ?? Date.now();
+      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+      if (!scope.ok) {
+        return { ok: false, fenced: false, error: scope.error };
+      }
+
+      const cleanFingerprint =
+        typeof input.requestFingerprint === 'string'
+          ? input.requestFingerprint.trim()
+          : '';
+      if (!cleanFingerprint) {
+        return {
+          ok: false,
+          fenced: false,
+          error: 'missing_request_fingerprint',
+        };
+      }
+      if (
+        input.attemptGeneration !== undefined &&
+        (!Number.isInteger(input.attemptGeneration) || input.attemptGeneration < 1)
+      ) {
+        return {
+          ok: false,
+          fenced: false,
+          error: 'invalid_attempt_generation',
+        };
+      }
+
+      const priorCmdRows = this.ctx.storage.sql
+        .exec<CommandLogRow>(
+          'SELECT * FROM lock_command_log WHERE request_id = ? LIMIT 1',
+          input.requestId,
+        )
+        .toArray();
+      if (priorCmdRows.length > 0) {
+        const prev = priorCmdRows[0];
+        const doorRow = this.ctx.storage.sql
+          .exec<LockStateRow>(
+            'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
+            input.doorId,
+          )
+          .toArray()[0];
+
+        const doorMismatch = prev.door_id !== input.doorId;
+        const fpMismatch =
+          prev.request_fingerprint !== null &&
+          prev.request_fingerprint !== cleanFingerprint;
+        if (doorMismatch || fpMismatch) {
+          return {
+            ok: false,
+            fenced: false,
+            existingOutcome: {
+              found: true,
+              conflict: true,
+              error: 'request_id_conflict',
+            },
+            error: 'request_id_conflict',
+          };
+        }
+
+        const commandOk =
+          prev.command_ok === 1 && prev.transition === 'LOCKED_TO_UNLOCKED';
+        return {
+          ok: true,
+          fenced: false,
+          existingOutcome: {
+            found: true,
+            conflict: false,
+            ok: commandOk,
+            lockTransition: prev.transition,
+            resultingState: prev.resulting_state,
+            reasonCode: prev.reason_code,
+            decisionId: prev.decision_id,
+            relockAt: prev.relock_at ?? null,
+            door: doorRow
+              ? mapDoorStatus(scope.orgId, scope.zoneId, doorRow)
+              : undefined,
+          },
+        };
+      }
+
+      const baseGen = input.expectedCurrentGeneration ?? 0;
+      const staleWindowMs = input.staleThresholdMs ?? 30_000;
+      const existingFence = this.ctx.storage.sql
+        .exec<{
+          min_generation: number;
+          door_id: string;
+          fence_state: string;
+          updated_at: number;
+        }>(
+          'SELECT min_generation, door_id, fence_state, updated_at FROM lock_request_fences WHERE request_id = ? LIMIT 1',
+          input.requestId,
+        )
+        .toArray();
+
+      let grantedGeneration: number;
+      if (existingFence.length > 0) {
+        const curFence = existingFence[0];
+        if (curFence.door_id !== input.doorId) {
+          return { ok: false, fenced: false, error: 'request_id_conflict' };
+        }
+        if (
+          input.attemptGeneration !== undefined &&
+          curFence.min_generation >= input.attemptGeneration &&
+          curFence.fence_state !== 'D1_FAILED'
+        ) {
+          return {
+            ok: false,
+            fenced: false,
+            error: 'stale_request_attempt_fenced',
+          };
+        }
+
+        const isReclaimable =
+          curFence.fence_state === 'D1_FAILED' ||
+          nowMs - curFence.updated_at >= staleWindowMs ||
+          baseGen >= curFence.min_generation;
+        if (!isReclaimable) {
+          return {
+            ok: false,
+            fenced: false,
+            error: 'request_in_progress',
+          };
+        }
+
+        grantedGeneration =
+          input.attemptGeneration !== undefined &&
+          input.attemptGeneration > curFence.min_generation
+            ? input.attemptGeneration
+            : Math.max(baseGen + 1, curFence.min_generation + 1);
+      } else {
+        grantedGeneration = input.attemptGeneration ?? baseGen + 1;
+      }
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO lock_request_fences (request_id, door_id, min_generation, fence_state, updated_at)
+         VALUES (?, ?, ?, 'ACTIVE', ?)
+         ON CONFLICT(request_id) DO UPDATE SET
+           min_generation = excluded.min_generation,
+           fence_state = 'ACTIVE',
+           updated_at = excluded.updated_at`,
+        input.requestId,
+        input.doorId,
+        grantedGeneration,
+        nowMs,
+      );
+
+      return {
+        ok: true,
+        fenced: true,
+        attemptGeneration: grantedGeneration,
+      };
+    });
+  }
+
+  /**
+   * Marks the current active fence as D1_FAILED while keeping min_generation
+   * in place so older attempts remain blocked and retries can recover immediately.
+   */
+  async markFenceD1Failed(input: {
+    orgId: string;
+    zoneId: string;
+    doorId: string;
+    requestId: string;
+    attemptGeneration: number;
+    nowMs?: number;
+  }): Promise<{ ok: boolean }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = input.nowMs ?? Date.now();
+      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+      if (!scope.ok) return { ok: false };
+
+      this.ctx.storage.sql.exec(
+        `UPDATE lock_request_fences
+         SET fence_state = 'D1_FAILED', updated_at = ?
+         WHERE request_id = ? AND door_id = ? AND min_generation = ?`,
+        nowMs,
+        input.requestId,
+        input.doorId,
+        input.attemptGeneration,
+      );
+      return { ok: true };
+    });
+  }
+
+  /**
+   * Read-only command outcome reconciliation for ambiguous RPC/timeout recovery.
+   */
+  async getCommandOutcome(input: {
+    orgId: string;
+    zoneId: string;
+    doorId: string;
+    requestId: string;
+    requestFingerprint: string;
+    nowMs?: number;
+  }): Promise<LockCommandLookupResult> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = input.nowMs ?? Date.now();
+      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+      if (!scope.ok) {
+        return { found: false, error: scope.error };
+      }
+
+      const cleanFingerprint =
+        typeof input.requestFingerprint === 'string'
+          ? input.requestFingerprint.trim()
+          : '';
+      if (!cleanFingerprint) {
+        return {
+          found: false,
+          conflict: true,
+          error: 'missing_request_fingerprint',
+        };
+      }
+
+      const priorCmdRows = this.ctx.storage.sql
+        .exec<CommandLogRow>(
+          'SELECT * FROM lock_command_log WHERE request_id = ? LIMIT 1',
+          input.requestId,
+        )
+        .toArray();
+      if (priorCmdRows.length === 0) {
+        return { found: false };
+      }
+
+      const prev = priorCmdRows[0];
+      const doorRow = this.ctx.storage.sql
+        .exec<LockStateRow>(
+          'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
+          input.doorId,
+        )
+        .toArray()[0];
+
+      const doorMismatch = prev.door_id !== input.doorId;
+      const fpMismatch =
+        prev.request_fingerprint !== null &&
+        prev.request_fingerprint !== cleanFingerprint;
+      if (doorMismatch || fpMismatch) {
+        return {
+          found: true,
+          conflict: true,
+          error: 'request_id_conflict',
+        };
+      }
+
+      const commandOk =
+        prev.command_ok === 1 && prev.transition === 'LOCKED_TO_UNLOCKED';
+      return {
+        found: true,
+        conflict: false,
+        ok: commandOk,
+        lockTransition: prev.transition,
+        resultingState: prev.resulting_state,
+        reasonCode: prev.reason_code,
+        decisionId: prev.decision_id,
+        relockAt: prev.relock_at ?? null,
+        door: doorRow
+          ? mapDoorStatus(scope.orgId, scope.zoneId, doorRow)
+          : undefined,
       };
     });
   }

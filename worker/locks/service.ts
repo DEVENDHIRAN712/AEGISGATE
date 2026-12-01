@@ -13,6 +13,7 @@ import type {
 import type { ZoneStatus } from '../../shared/types/rbac';
 import { AuthError } from '../auth/jwt';
 import type { Env } from '../env';
+import { sha256Hex } from '../devices/crypto';
 import { verifySignedDeviceRequest } from '../devices/requestAuth';
 import { evaluateZeroTrustPolicy } from '../policy/pdp';
 import { assertNoForgedPostureHeaders } from '../posture/engine';
@@ -154,7 +155,55 @@ export async function recordLockAdminAction(
   return id;
 }
 
-async function recordLockHistoryRow(
+const STALE_RESERVED_THRESHOLD_SEC = 30;
+
+interface LockAccessRequestDbRow {
+  org_id: string;
+  request_id: string;
+  door_id: string;
+  zone_id: string;
+  employee_id: string;
+  device_id: string;
+  requested_action: string;
+  request_fingerprint: string;
+  actor_admin_id: string;
+  status: 'RESERVED' | 'FINALIZED' | 'AMBIGUOUS';
+  attempt_generation: number;
+  decision_id: string | null;
+  access_decision: 'ALLOW' | 'DENY' | null;
+  lock_transition: LockTransitionOutcome | null;
+  resulting_state: LockTwinState | null;
+  relock_at: number | null;
+  reason_code: string | null;
+  internal_reason_code: string | null;
+  http_status: number | null;
+  audit_recorded: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export async function computeLockRequestFingerprint(params: {
+  orgId: string;
+  zoneId: string;
+  doorId: string;
+  employeeId: string;
+  deviceId: string;
+  requestedAction: string;
+  actorAdminId: string;
+}): Promise<string> {
+  const canonical = [
+    params.orgId,
+    params.zoneId,
+    params.doorId,
+    params.employeeId,
+    params.deviceId,
+    params.requestedAction,
+    params.actorAdminId,
+  ].join('\n');
+  return sha256Hex(new TextEncoder().encode(canonical));
+}
+
+function buildLockHistoryInsertStatement(
   db: D1Database,
   params: {
     orgId: string;
@@ -171,11 +220,11 @@ async function recordLockHistoryRow(
     reasonCode: string;
     recordedAtSec: number;
   },
-): Promise<void> {
+): D1PreparedStatement {
   const id = `lhist-${crypto.randomUUID()}`;
-  await db
+  return db
     .prepare(
-      `INSERT OR IGNORE INTO lock_access_history (
+      `INSERT INTO lock_access_history (
          id, org_id, request_id, decision_id, actor_admin_id, employee_id, device_id,
          door_id, zone_id, access_decision, lock_transition, resulting_state, reason_code, recorded_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -195,8 +244,28 @@ async function recordLockHistoryRow(
       params.resultingState,
       params.reasonCode,
       params.recordedAtSec,
-    )
-    .run();
+    );
+}
+
+async function recordLockHistoryRowStrict(
+  db: D1Database,
+  params: {
+    orgId: string;
+    requestId: string;
+    decisionId: string;
+    actorAdminId: string | null;
+    employeeId: string | null;
+    deviceId: string | null;
+    doorId: string;
+    zoneId: string;
+    accessDecision: 'ALLOW' | 'DENY';
+    lockTransition: LockTransitionOutcome;
+    resultingState: LockTwinState;
+    reasonCode: string;
+    recordedAtSec: number;
+  },
+): Promise<void> {
+  await buildLockHistoryInsertStatement(db, params).run();
 }
 
 export async function syncDoorToCoordinator(
@@ -278,11 +347,520 @@ export async function fetchDoorWithLiveStatus(
   return { door: mapSmartLockRow(row), liveStatus };
 }
 
+interface DoorAccessAuditOutcome {
+  requestId: string;
+  decisionId: string;
+  accessDecision: 'ALLOW' | 'DENY';
+  lockTransition: LockTransitionOutcome;
+  resultingState: LockTwinState;
+  relockAt: number | null;
+  internalReason: string;
+  externalReason: string;
+  httpStatus: number;
+  doCommitted: boolean;
+}
+
+function httpStatusForLockTransition(transition: LockTransitionOutcome): number {
+  if (transition === 'LOCKED_TO_UNLOCKED' || transition === 'NONE_DUPLICATE_IDEMPOTENT') {
+    return 200;
+  }
+  if (transition === 'NONE_ALREADY_UNLOCKED') {
+    return 409;
+  }
+  if (transition === 'NONE_OFFLINE' || transition === 'NONE_FAILED_SAFE') {
+    return 503;
+  }
+  return 403;
+}
+
+async function finalizeAccessRequestOutcome(
+  db: D1Database,
+  context: {
+    orgId: string;
+    actorAdminId: string;
+    employeeId: string;
+    deviceId: string;
+    doorId: string;
+    zoneId: string;
+    attemptGeneration: number;
+    nowSec: number;
+  },
+  outcome: DoorAccessAuditOutcome,
+): Promise<{ status: number; body: LockAccessExecutionResponse }> {
+  const historyId = `lhist-${crypto.randomUUID()}`;
+  const historyStmt = db
+    .prepare(
+      `INSERT INTO lock_access_history (
+         id, org_id, request_id, decision_id, actor_admin_id, employee_id, device_id,
+         door_id, zone_id, access_decision, lock_transition, resulting_state, reason_code, recorded_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM lock_access_requests
+         WHERE org_id = ? AND request_id = ? AND attempt_generation = ? AND status != 'FINALIZED'
+       )`,
+    )
+    .bind(
+      historyId,
+      context.orgId,
+      outcome.requestId,
+      outcome.decisionId,
+      context.actorAdminId,
+      context.employeeId,
+      context.deviceId,
+      context.doorId,
+      context.zoneId,
+      outcome.accessDecision,
+      outcome.lockTransition,
+      outcome.resultingState,
+      outcome.internalReason,
+      context.nowSec,
+      context.orgId,
+      outcome.requestId,
+      context.attemptGeneration,
+    );
+
+  const updateReqStmt = db
+    .prepare(
+      `UPDATE lock_access_requests
+       SET status = 'FINALIZED',
+           decision_id = ?,
+           access_decision = ?,
+           lock_transition = ?,
+           resulting_state = ?,
+           relock_at = ?,
+           reason_code = ?,
+           internal_reason_code = ?,
+           http_status = ?,
+           audit_recorded = 1,
+           updated_at = ?
+       WHERE org_id = ? AND request_id = ? AND attempt_generation = ? AND status != 'FINALIZED'`,
+    )
+    .bind(
+      outcome.decisionId,
+      outcome.accessDecision,
+      outcome.lockTransition,
+      outcome.resultingState,
+      outcome.relockAt,
+      outcome.externalReason,
+      outcome.internalReason,
+      outcome.httpStatus,
+      context.nowSec,
+      context.orgId,
+      outcome.requestId,
+      context.attemptGeneration,
+    );
+
+  let persisted = false;
+  let superseded = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const results = await db.batch([historyStmt, updateReqStmt]);
+      if ((results[1]?.meta?.changes ?? 0) !== 1) {
+        superseded = true;
+        break;
+      }
+      persisted = true;
+      break;
+    } catch {
+      // Retry once on transient D1 failure
+    }
+  }
+
+  if (superseded) {
+    throw new HttpError(
+      409,
+      'stale_request_attempt',
+      'Request ownership was superseded by a newer recovery attempt',
+    );
+  }
+
+  if (!persisted) {
+    try {
+      const fallbackRes = await db
+        .prepare(
+          `UPDATE lock_access_requests
+           SET status = 'FINALIZED',
+               decision_id = ?,
+               access_decision = ?,
+               lock_transition = ?,
+               resulting_state = ?,
+               relock_at = ?,
+               reason_code = ?,
+               internal_reason_code = ?,
+               http_status = ?,
+               audit_recorded = 0,
+               updated_at = ?
+           WHERE org_id = ? AND request_id = ? AND attempt_generation = ? AND status != 'FINALIZED'`,
+        )
+        .bind(
+          outcome.decisionId,
+          outcome.accessDecision,
+          outcome.lockTransition,
+          outcome.resultingState,
+          outcome.relockAt,
+          outcome.externalReason,
+          outcome.internalReason,
+          outcome.httpStatus,
+          context.nowSec,
+          context.orgId,
+          outcome.requestId,
+          context.attemptGeneration,
+        )
+        .run();
+      if ((fallbackRes.meta?.changes ?? 0) !== 1) {
+        throw new HttpError(
+          409,
+          'stale_request_attempt',
+          'Request ownership was superseded by a newer recovery attempt',
+        );
+      }
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof HttpError) throw fallbackErr;
+      // Request remains reserved/ambiguous in D1 for safe reconciliation
+    }
+
+    // Never claim the DO operation failed if DO already executed/committed it
+    return {
+      status: 503,
+      body: {
+        requestId: outcome.requestId,
+        decisionId: outcome.decisionId,
+        decision: outcome.accessDecision,
+        orgId: context.orgId,
+        doorId: context.doorId,
+        zoneId: context.zoneId,
+        doorState: outcome.resultingState,
+        lockTransition: outcome.lockTransition,
+        relockAt: outcome.relockAt,
+        reasonCode: 'audit_persistence_pending',
+        recordedAt: context.nowSec,
+      },
+    };
+  }
+
+  return {
+    status: outcome.httpStatus,
+    body: {
+      requestId: outcome.requestId,
+      decisionId: outcome.decisionId,
+      decision: outcome.accessDecision,
+      orgId: context.orgId,
+      doorId: context.doorId,
+      zoneId: context.zoneId,
+      doorState: outcome.resultingState,
+      lockTransition: outcome.lockTransition,
+      relockAt: outcome.relockAt,
+      reasonCode: outcome.externalReason,
+      recordedAt: context.nowSec,
+    },
+  };
+}
+
+async function replayFinalizedAccessRequest(
+  env: Env,
+  existing: LockAccessRequestDbRow,
+  nowMs: number,
+): Promise<{ status: number; body: LockAccessExecutionResponse }> {
+  const decisionId = existing.decision_id ?? `dec-${crypto.randomUUID()}`;
+  const accessDecision = existing.access_decision ?? 'DENY';
+  const storedTransition = existing.lock_transition ?? 'NONE_DENIED';
+  const storedState = existing.resulting_state ?? 'LOCKED';
+  const storedExternalReason = existing.reason_code ?? 'access_denied';
+  const storedInternalReason = existing.internal_reason_code ?? storedExternalReason;
+  const storedStatus = existing.http_status ?? 403;
+
+  // Complete any pending audit write if an earlier request persisted FINALIZED with audit_recorded = 0
+  if (existing.audit_recorded === 0) {
+    try {
+      const existingHist = await env.DB.prepare(
+        'SELECT id FROM lock_access_history WHERE org_id = ? AND request_id = ? LIMIT 1',
+      )
+        .bind(existing.org_id, existing.request_id)
+        .first<{ id: string }>();
+
+      const updateAuditStmt = env.DB
+        .prepare(
+          'UPDATE lock_access_requests SET audit_recorded = 1, updated_at = ? WHERE org_id = ? AND request_id = ?',
+        )
+        .bind(Math.floor(nowMs / 1000), existing.org_id, existing.request_id);
+
+      if (existingHist) {
+        await updateAuditStmt.run();
+      } else {
+        const histStmt = buildLockHistoryInsertStatement(env.DB, {
+          orgId: existing.org_id,
+          requestId: existing.request_id,
+          decisionId,
+          actorAdminId: existing.actor_admin_id,
+          employeeId: existing.employee_id,
+          deviceId: existing.device_id,
+          doorId: existing.door_id,
+          zoneId: existing.zone_id,
+          accessDecision,
+          lockTransition: storedTransition,
+          resultingState: storedState,
+          reasonCode: storedInternalReason,
+          recordedAtSec: existing.updated_at,
+        });
+        await env.DB.batch([histStmt, updateAuditStmt]);
+      }
+    } catch {
+      return {
+        status: 503,
+        body: {
+          requestId: existing.request_id,
+          decisionId,
+          decision: accessDecision,
+          orgId: existing.org_id,
+          doorId: existing.door_id,
+          zoneId: existing.zone_id,
+          doorState: storedState,
+          lockTransition: storedTransition,
+          relockAt: existing.relock_at,
+          reasonCode: 'audit_persistence_pending',
+          recordedAt: existing.updated_at,
+        },
+      };
+    }
+  }
+
+  // Successful original unlock replays idempotently as 200 NONE_DUPLICATE_IDEMPOTENT without re-unlocking
+  if (
+    storedStatus === 200 &&
+    accessDecision === 'ALLOW' &&
+    storedTransition === 'LOCKED_TO_UNLOCKED'
+  ) {
+    let liveState: LockTwinState = storedState;
+    let liveRelockAt: number | null = existing.relock_at;
+    try {
+      const stub = getLockCoordinatorStub(env, existing.org_id, existing.zone_id);
+      const st = await stub.getDoorStatus(
+        existing.org_id,
+        existing.zone_id,
+        existing.door_id,
+        nowMs,
+      );
+      if (st.ok && st.door) {
+        liveState = st.door.lockState;
+        liveRelockAt = st.door.relockAt;
+      }
+    } catch {
+      // Fallback to stored state
+    }
+
+    return {
+      status: 200,
+      body: {
+        requestId: existing.request_id,
+        decisionId,
+        decision: 'ALLOW',
+        orgId: existing.org_id,
+        doorId: existing.door_id,
+        zoneId: existing.zone_id,
+        doorState: liveState,
+        lockTransition: 'NONE_DUPLICATE_IDEMPOTENT',
+        relockAt: liveRelockAt,
+        reasonCode: 'idempotent_request_replay',
+        recordedAt: existing.updated_at,
+      },
+    };
+  }
+
+  // Original DENY or rejected DO command always replays the exact original rejection and status
+  return {
+    status: storedStatus,
+    body: {
+      requestId: existing.request_id,
+      decisionId,
+      decision: accessDecision,
+      orgId: existing.org_id,
+      doorId: existing.door_id,
+      zoneId: existing.zone_id,
+      doorState: storedState,
+      lockTransition: storedTransition,
+      relockAt: existing.relock_at,
+      reasonCode: storedExternalReason,
+      recordedAt: existing.updated_at,
+    },
+  };
+}
+
+async function finalizeFromCoordinatorLookup(
+  db: D1Database,
+  params: {
+    orgId: string;
+    zoneId: string;
+    doorId: string;
+    requestId: string;
+    decisionId: string;
+    actorAdminId: string;
+    employeeId: string;
+    deviceId: string;
+    attemptGeneration: number;
+    nowSec: number;
+    isRetry: boolean;
+  },
+  lookup: {
+    lockTransition: LockTransitionOutcome;
+    resultingState: LockTwinState;
+    reasonCode?: string;
+    decisionId?: string | null;
+    relockAt?: number | null;
+  },
+): Promise<{ status: number; body: LockAccessExecutionResponse }> {
+  const httpStatus = httpStatusForLockTransition(lookup.lockTransition);
+  const finalized = await finalizeAccessRequestOutcome(
+    db,
+    {
+      orgId: params.orgId,
+      actorAdminId: params.actorAdminId,
+      employeeId: params.employeeId,
+      deviceId: params.deviceId,
+      doorId: params.doorId,
+      zoneId: params.zoneId,
+      attemptGeneration: params.attemptGeneration,
+      nowSec: params.nowSec,
+    },
+    {
+      requestId: params.requestId,
+      decisionId: lookup.decisionId ?? params.decisionId,
+      accessDecision: 'ALLOW',
+      lockTransition: lookup.lockTransition,
+      resultingState: lookup.resultingState,
+      relockAt: lookup.relockAt ?? null,
+      internalReason: lookup.reasonCode ?? 'authorized_unlock',
+      externalReason: lookup.reasonCode ?? 'authorized_unlock',
+      httpStatus,
+      doCommitted: true,
+    },
+  );
+
+  if (
+    params.isRetry &&
+    finalized.status === 200 &&
+    lookup.lockTransition === 'LOCKED_TO_UNLOCKED'
+  ) {
+    return {
+      status: 200,
+      body: {
+        ...finalized.body,
+        lockTransition: 'NONE_DUPLICATE_IDEMPOTENT',
+        reasonCode: 'idempotent_request_replay',
+      },
+    };
+  }
+  return finalized;
+}
+
+async function reconcileCoordinatorCommand(
+  env: Env,
+  params: {
+    orgId: string;
+    zoneId: string;
+    doorId: string;
+    requestId: string;
+    requestFingerprint: string;
+    decisionId: string;
+    actorAdminId: string;
+    employeeId: string;
+    deviceId: string;
+    attemptGeneration: number;
+    nowMs: number;
+    nowSec: number;
+    wasAmbiguous: boolean;
+    isRetry: boolean;
+  },
+): Promise<{ status: number; body: LockAccessExecutionResponse }> {
+  const stub = getLockCoordinatorStub(env, params.orgId, params.zoneId);
+  let lookup;
+  try {
+    lookup = await stub.getCommandOutcome({
+      orgId: params.orgId,
+      zoneId: params.zoneId,
+      doorId: params.doorId,
+      requestId: params.requestId,
+      requestFingerprint: params.requestFingerprint,
+      nowMs: params.nowMs,
+    });
+  } catch {
+    return {
+      status: 503,
+      body: {
+        requestId: params.requestId,
+        decisionId: params.decisionId,
+        decision: 'ALLOW',
+        orgId: params.orgId,
+        doorId: params.doorId,
+        zoneId: params.zoneId,
+        doorState: 'UNKNOWN',
+        lockTransition: 'AMBIGUOUS_RECONCILIATION_REQUIRED',
+        relockAt: null,
+        reasonCode: 'lock_outcome_ambiguous',
+        recordedAt: params.nowSec,
+      },
+    };
+  }
+
+  if (lookup.conflict) {
+    throw new HttpError(
+      409,
+      'request_id_conflict',
+      'requestId is already bound to a different door or request context',
+    );
+  }
+
+  if (lookup.found && lookup.lockTransition && lookup.resultingState) {
+    return finalizeFromCoordinatorLookup(env.DB, params, {
+      lockTransition: lookup.lockTransition,
+      resultingState: lookup.resultingState,
+      reasonCode: lookup.reasonCode,
+      decisionId: lookup.decisionId,
+      relockAt: lookup.relockAt,
+    });
+  }
+
+  if (params.wasAmbiguous) {
+    // Reconciled cleanly with DO confirming command was never committed -> safe to record NONE_FAILED_SAFE
+    return finalizeAccessRequestOutcome(
+      env.DB,
+      {
+        orgId: params.orgId,
+        actorAdminId: params.actorAdminId,
+        employeeId: params.employeeId,
+        deviceId: params.deviceId,
+        doorId: params.doorId,
+        zoneId: params.zoneId,
+        attemptGeneration: params.attemptGeneration,
+        nowSec: params.nowSec,
+      },
+      {
+        requestId: params.requestId,
+        decisionId: params.decisionId,
+        accessDecision: 'ALLOW',
+        lockTransition: 'NONE_FAILED_SAFE',
+        resultingState: 'LOCKED',
+        relockAt: null,
+        internalReason: 'lock_coordinator_unavailable',
+        externalReason: 'lock_coordinator_unavailable',
+        httpStatus: 503,
+        doCommitted: false,
+      },
+    );
+  }
+
+  throw new HttpError(
+    409,
+    'request_in_progress',
+    'An identical access request is currently in progress',
+  );
+}
+
 /**
  * Executes a Zero Trust door access request through:
- *  PEP (caller authz + forged-header check + ECDSA V2 proof + replay nonce)
- *  -> PDP (policies, RBAC, posture, risk, org-wide baselines)
- *  -> LockCoordinatorDO (only when PDP returns ALLOW).
+ *  PEP (caller authz + forged-header check + ECDSA V2 proof + replay nonce + requestId reservation)
+ *  -> PDP (policies, RBAC, posture, risk, org-wide baselines, strict zone:unlock action check)
+ *  -> LockCoordinatorDO (only when PDP returns matching ALLOW).
  */
 export async function executeZeroTrustDoorAccess(params: {
   request: Request;
@@ -291,9 +869,14 @@ export async function executeZeroTrustDoorAccess(params: {
   actorAdminId: string;
   doorId: string;
   nowMs?: number;
+  staleReservedTtlSec?: number;
+  evaluatePolicy?: typeof evaluateZeroTrustPolicy;
 }): Promise<{ status: number; body: LockAccessExecutionResponse }> {
   const nowMs = params.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
+  const staleThresholdSec =
+    params.staleReservedTtlSec ?? STALE_RESERVED_THRESHOLD_SEC;
+  const evaluatePolicy = params.evaluatePolicy ?? evaluateZeroTrustPolicy;
 
   const doorRow = await params.env.DB.prepare(
     'SELECT * FROM smart_locks WHERE id = ? AND org_id = ? LIMIT 1',
@@ -364,6 +947,14 @@ export async function executeZeroTrustDoorAccess(params: {
         'Client-supplied employeeId does not match registered device owner',
       );
     }
+    const claimedDeviceId = optionalString(bodyObj, 'deviceId', 128);
+    if (claimedDeviceId && claimedDeviceId !== device.deviceId) {
+      throw new AuthError(
+        403,
+        'device_identity_mismatch',
+        'Client-supplied deviceId does not match signed device header',
+      );
+    }
     const claimedOrgId = optionalString(bodyObj, 'orgId', 128);
     if (claimedOrgId && claimedOrgId !== params.orgId) {
       throw new AuthError(
@@ -381,35 +972,458 @@ export async function executeZeroTrustDoorAccess(params: {
       );
     }
 
+    // P8-10: Only zone:unlock is permitted on smart-lock door access; reject zone:enter cleanly
     const requestedAction =
       optionalString(bodyObj, 'action', 64) ?? 'zone:unlock';
-    if (requestedAction !== 'zone:unlock' && requestedAction !== 'zone:enter') {
+    if (requestedAction !== 'zone:unlock') {
       throw new HttpError(
         400,
         'validation_error',
-        'Door access requests only support zone:unlock or zone:enter actions',
+        'Door access requests only support zone:unlock',
       );
     }
 
-    // Check prior D1 request history for idempotent replay AFTER cryptographic device proof succeeded
-    const existingHistory = await params.env.DB.prepare(
-      'SELECT * FROM lock_access_history WHERE org_id = ? AND request_id = ? LIMIT 1',
-    )
-      .bind(params.orgId, requestId)
-      .first<LockHistoryDbRow>();
-
-    // Never trust client-supplied decision flags; always run authoritative Zero Trust PDP
-    const pdpResult = await evaluateZeroTrustPolicy(params.env, {
+    const requestFingerprint = await computeLockRequestFingerprint({
       orgId: params.orgId,
-      actorAdminId: params.actorAdminId,
+      zoneId: doorRow.zone_id,
+      doorId: doorRow.id,
       employeeId: device.employeeId,
       deviceId: device.deviceId,
-      zoneId: doorRow.zone_id,
       requestedAction,
-      nowMs,
+      actorAdminId: params.actorAdminId,
     });
 
-    if (pdpResult.decision === 'DENY') {
+    let activeGeneration = 1;
+
+    // Atomically reserve (org_id, request_id) in D1 BEFORE any PDP or DO side effect
+    const reserveRes = await params.env.DB.prepare(
+      `INSERT INTO lock_access_requests (
+         org_id, request_id, door_id, zone_id, employee_id, device_id,
+         requested_action, request_fingerprint, actor_admin_id,
+         status, attempt_generation, audit_recorded, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', 1, 0, ?, ?)
+       ON CONFLICT(org_id, request_id) DO NOTHING`,
+    )
+      .bind(
+        params.orgId,
+        requestId,
+        doorRow.id,
+        doorRow.zone_id,
+        device.employeeId,
+        device.deviceId,
+        requestedAction,
+        requestFingerprint,
+        params.actorAdminId,
+        nowSec,
+        nowSec,
+      )
+      .run();
+
+    if ((reserveRes.meta?.changes ?? 0) !== 1) {
+      let existingReq = await params.env.DB.prepare(
+        'SELECT * FROM lock_access_requests WHERE org_id = ? AND request_id = ? LIMIT 1',
+      )
+        .bind(params.orgId, requestId)
+        .first<LockAccessRequestDbRow>();
+
+      if (!existingReq) {
+        throw new HttpError(
+          409,
+          'request_id_conflict',
+          'requestId conflict detected',
+        );
+      }
+
+      if (
+        existingReq.door_id !== doorRow.id ||
+        existingReq.zone_id !== doorRow.zone_id ||
+        existingReq.request_fingerprint !== requestFingerprint
+      ) {
+        throw new HttpError(
+          409,
+          'request_id_conflict',
+          'requestId is already bound to a different door, zone, or request context',
+        );
+      }
+
+      // If a non-stale identical concurrent request is still RESERVED, poll briefly before reconciling
+      for (
+        let waitIdx = 0;
+        waitIdx < 4 &&
+        existingReq.status === 'RESERVED' &&
+        nowSec - existingReq.updated_at < staleThresholdSec;
+        waitIdx += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const refreshed = await params.env.DB.prepare(
+          'SELECT * FROM lock_access_requests WHERE org_id = ? AND request_id = ? LIMIT 1',
+        )
+          .bind(params.orgId, requestId)
+          .first<LockAccessRequestDbRow>();
+        if (refreshed) existingReq = refreshed;
+      }
+
+      if (existingReq.status === 'FINALIZED') {
+        return replayFinalizedAccessRequest(params.env, existingReq, nowMs);
+      }
+
+      if (existingReq.status === 'AMBIGUOUS') {
+        return reconcileCoordinatorCommand(params.env, {
+          orgId: params.orgId,
+          zoneId: doorRow.zone_id,
+          doorId: doorRow.id,
+          requestId,
+          requestFingerprint,
+          decisionId: existingReq.decision_id ?? `dec-${crypto.randomUUID()}`,
+          actorAdminId: params.actorAdminId,
+          employeeId: device.employeeId,
+          deviceId: device.deviceId,
+          attemptGeneration: existingReq.attempt_generation,
+          nowMs,
+          nowSec,
+          wasAmbiguous: true,
+          isRetry: true,
+        });
+      }
+
+      // status === 'RESERVED': inspect DO command log first before any stale takeover
+      const stub = getLockCoordinatorStub(
+        params.env,
+        params.orgId,
+        doorRow.zone_id,
+      );
+      let lookup;
+      try {
+        lookup = await stub.getCommandOutcome({
+          orgId: params.orgId,
+          zoneId: doorRow.zone_id,
+          doorId: doorRow.id,
+          requestId,
+          requestFingerprint,
+          nowMs,
+        });
+      } catch {
+        // Never guess or take over while DO is unavailable
+        return {
+          status: 503,
+          body: {
+            requestId,
+            decisionId: existingReq.decision_id ?? `dec-${crypto.randomUUID()}`,
+            decision: 'ALLOW',
+            orgId: params.orgId,
+            doorId: doorRow.id,
+            zoneId: doorRow.zone_id,
+            doorState: 'UNKNOWN',
+            lockTransition: 'AMBIGUOUS_RECONCILIATION_REQUIRED',
+            relockAt: null,
+            reasonCode: 'lock_outcome_ambiguous',
+            recordedAt: nowSec,
+          },
+        };
+      }
+
+      if (lookup.conflict) {
+        throw new HttpError(
+          409,
+          'request_id_conflict',
+          'requestId is already bound to a different door or request context',
+        );
+      }
+
+      if (lookup.found && lookup.lockTransition && lookup.resultingState) {
+        return finalizeFromCoordinatorLookup(
+          params.env.DB,
+          {
+            orgId: params.orgId,
+            zoneId: doorRow.zone_id,
+            doorId: doorRow.id,
+            requestId,
+            decisionId: existingReq.decision_id ?? `dec-${crypto.randomUUID()}`,
+            actorAdminId: params.actorAdminId,
+            employeeId: device.employeeId,
+            deviceId: device.deviceId,
+            attemptGeneration: existingReq.attempt_generation,
+            nowSec,
+            isRetry: true,
+          },
+          {
+            lockTransition: lookup.lockTransition,
+            resultingState: lookup.resultingState,
+            reasonCode: lookup.reasonCode,
+            decisionId: lookup.decisionId,
+            relockAt: lookup.relockAt,
+          },
+        );
+      }
+
+      // Command not in DO yet: if reservation is not stale, treat as active in-flight request
+      if (nowSec - existingReq.updated_at < staleThresholdSec) {
+        throw new HttpError(
+          409,
+          'request_in_progress',
+          'An identical access request is currently in progress',
+        );
+      }
+
+      // Linearization point for stale RESERVED takeover: establish DO generation fence BEFORE mutating D1.
+      // Because LockCoordinatorDO serializes fenceRequestAttempt and unlockDoor inside blockConcurrencyWhile,
+      // once fenceRequestAttempt succeeds, no attempt < grantedGeneration can ever execute unlockDoor,
+      // and any old command committed prior to fencing is returned via existingOutcome.
+      let fenceRes;
+      try {
+        fenceRes = await stub.fenceRequestAttempt({
+          orgId: params.orgId,
+          zoneId: doorRow.zone_id,
+          doorId: doorRow.id,
+          requestId,
+          expectedCurrentGeneration: existingReq.attempt_generation,
+          staleThresholdMs: staleThresholdSec * 1000,
+          requestFingerprint,
+          nowMs,
+        });
+      } catch {
+        // DO unavailable during fencing: D1 reservation timestamp remains stale for immediate retry
+        return {
+          status: 503,
+          body: {
+            requestId,
+            decisionId: existingReq.decision_id ?? `dec-${crypto.randomUUID()}`,
+            decision: 'ALLOW',
+            orgId: params.orgId,
+            doorId: doorRow.id,
+            zoneId: doorRow.zone_id,
+            doorState: 'UNKNOWN',
+            lockTransition: 'AMBIGUOUS_RECONCILIATION_REQUIRED',
+            relockAt: null,
+            reasonCode: 'lock_outcome_ambiguous',
+            recordedAt: nowSec,
+          },
+        };
+      }
+
+      if (
+        fenceRes.existingOutcome?.found &&
+        fenceRes.existingOutcome.lockTransition &&
+        fenceRes.existingOutcome.resultingState
+      ) {
+        if (fenceRes.existingOutcome.conflict) {
+          throw new HttpError(
+            409,
+            'request_id_conflict',
+            'requestId is already bound to a different door or request context',
+          );
+        }
+        return finalizeFromCoordinatorLookup(
+          params.env.DB,
+          {
+            orgId: params.orgId,
+            zoneId: doorRow.zone_id,
+            doorId: doorRow.id,
+            requestId,
+            decisionId:
+              fenceRes.existingOutcome.decisionId ?? `dec-${crypto.randomUUID()}`,
+            actorAdminId: params.actorAdminId,
+            employeeId: device.employeeId,
+            deviceId: device.deviceId,
+            attemptGeneration: existingReq.attempt_generation,
+            nowSec,
+            isRetry: true,
+          },
+          {
+            lockTransition: fenceRes.existingOutcome.lockTransition,
+            resultingState: fenceRes.existingOutcome.resultingState,
+            reasonCode: fenceRes.existingOutcome.reasonCode,
+            decisionId: fenceRes.existingOutcome.decisionId,
+            relockAt: fenceRes.existingOutcome.relockAt,
+          },
+        );
+      }
+
+      if (!fenceRes.ok || !fenceRes.fenced || !fenceRes.attemptGeneration) {
+        if (fenceRes.error === 'request_id_conflict') {
+          throw new HttpError(
+            409,
+            'request_id_conflict',
+            'requestId is already bound to a different door or request context',
+          );
+        }
+        if (fenceRes.error === 'request_in_progress') {
+          throw new HttpError(
+            409,
+            'request_in_progress',
+            'An identical recovery attempt is currently in progress',
+          );
+        }
+        throw new HttpError(
+          409,
+          'stale_request_attempt',
+          'Request ownership was superseded by a newer recovery attempt',
+        );
+      }
+
+      const grantedGeneration = fenceRes.attemptGeneration;
+
+      // Commit D1 ownership CAS to match the granted DO generation
+      let casRes;
+      try {
+        casRes = await params.env.DB.prepare(
+          `UPDATE lock_access_requests
+           SET status = 'RESERVED',
+               decision_id = NULL,
+               attempt_generation = ?,
+               updated_at = ?
+           WHERE org_id = ? AND request_id = ? AND status = 'RESERVED' AND attempt_generation = ?`,
+        )
+          .bind(
+            grantedGeneration,
+            nowSec,
+            params.orgId,
+            requestId,
+            existingReq.attempt_generation,
+          )
+          .run();
+      } catch {
+        // D1 failure after DO fence succeeded: preserve min_generation fence against older attempts
+        // while marking the DO fence D1_FAILED so immediate retries recover without waiting 30s.
+        try {
+          await stub.markFenceD1Failed({
+            orgId: params.orgId,
+            zoneId: doorRow.zone_id,
+            doorId: doorRow.id,
+            requestId,
+            attemptGeneration: grantedGeneration,
+            nowMs,
+          });
+        } catch {
+          // Ignore secondary failure
+        }
+        return {
+          status: 503,
+          body: {
+            requestId,
+            decisionId: existingReq.decision_id ?? `dec-${crypto.randomUUID()}`,
+            decision: 'ALLOW',
+            orgId: params.orgId,
+            doorId: doorRow.id,
+            zoneId: doorRow.zone_id,
+            doorState: 'UNKNOWN',
+            lockTransition: 'AMBIGUOUS_RECONCILIATION_REQUIRED',
+            relockAt: null,
+            reasonCode: 'd1_reservation_failed',
+            recordedAt: nowSec,
+          },
+        };
+      }
+
+      if ((casRes.meta?.changes ?? 0) !== 1) {
+        const afterCas = await params.env.DB.prepare(
+          'SELECT * FROM lock_access_requests WHERE org_id = ? AND request_id = ? LIMIT 1',
+        )
+          .bind(params.orgId, requestId)
+          .first<LockAccessRequestDbRow>();
+        if (afterCas && afterCas.status === 'FINALIZED') {
+          return replayFinalizedAccessRequest(params.env, afterCas, nowMs);
+        }
+        if (afterCas && afterCas.status === 'AMBIGUOUS') {
+          return reconcileCoordinatorCommand(params.env, {
+            orgId: params.orgId,
+            zoneId: doorRow.zone_id,
+            doorId: doorRow.id,
+            requestId,
+            requestFingerprint,
+            decisionId: afterCas.decision_id ?? `dec-${crypto.randomUUID()}`,
+            actorAdminId: params.actorAdminId,
+            employeeId: device.employeeId,
+            deviceId: device.deviceId,
+            attemptGeneration: afterCas.attempt_generation,
+            nowMs,
+            nowSec,
+            wasAmbiguous: true,
+            isRetry: true,
+          });
+        }
+        try {
+          await stub.markFenceD1Failed({
+            orgId: params.orgId,
+            zoneId: doorRow.zone_id,
+            doorId: doorRow.id,
+            requestId,
+            attemptGeneration: grantedGeneration,
+            nowMs,
+          });
+        } catch {
+          // Ignore cleanup error
+        }
+        throw new HttpError(
+          409,
+          'stale_request_attempt',
+          'D1 request ownership changed concurrently during takeover',
+        );
+      }
+
+      activeGeneration = grantedGeneration;
+      // Owned by activeGeneration in both DO and D1; continue to PDP + DO execution
+    }
+
+    // Never trust client-supplied decision flags; always run authoritative Zero Trust PDP
+    let pdpResult;
+    try {
+      pdpResult = await evaluatePolicy(params.env, {
+        orgId: params.orgId,
+        actorAdminId: params.actorAdminId,
+        employeeId: device.employeeId,
+        deviceId: device.deviceId,
+        zoneId: doorRow.zone_id,
+        requestedAction,
+        nowMs,
+      });
+    } catch {
+      const failDecisionId = `dec-${crypto.randomUUID()}`;
+      return finalizeAccessRequestOutcome(
+        params.env.DB,
+        {
+          orgId: params.orgId,
+          actorAdminId: params.actorAdminId,
+          employeeId: device.employeeId,
+          deviceId: device.deviceId,
+          doorId: doorRow.id,
+          zoneId: doorRow.zone_id,
+          attemptGeneration: activeGeneration,
+          nowSec,
+        },
+        {
+          requestId,
+          decisionId: failDecisionId,
+          accessDecision: 'DENY',
+          lockTransition: 'NONE_DENIED',
+          resultingState: 'LOCKED',
+          relockAt: null,
+          internalReason: 'pdp_dependency_error',
+          externalReason: 'access_denied',
+          httpStatus: 403,
+          doCommitted: false,
+        },
+      );
+    }
+
+    // Strictly validate PDP result shape and context binding before acting (fail closed)
+    const validPdpDecisionId =
+      typeof pdpResult?.decisionId === 'string' &&
+      pdpResult.decisionId.trim().length > 0
+        ? pdpResult.decisionId.trim()
+        : `dec-${crypto.randomUUID()}`;
+    const pdpContextMatches =
+      pdpResult !== null &&
+      typeof pdpResult === 'object' &&
+      typeof pdpResult.decisionId === 'string' &&
+      pdpResult.decisionId.trim().length > 0 &&
+      (pdpResult.decision === 'ALLOW' || pdpResult.decision === 'DENY') &&
+      pdpResult.orgId === params.orgId &&
+      pdpResult.zoneId === doorRow.zone_id &&
+      pdpResult.requestedAction === 'zone:unlock' &&
+      pdpResult.subjectEmployeeId === device.employeeId;
+
+    if (!pdpContextMatches || pdpResult.decision !== 'ALLOW') {
       let currentState: LockTwinState =
         zoneRow?.status === 'lockdown'
           ? 'LOCKDOWN'
@@ -417,7 +1431,11 @@ export async function executeZeroTrustDoorAccess(params: {
             ? 'OFFLINE'
             : 'LOCKED';
       try {
-        const stub = getLockCoordinatorStub(params.env, params.orgId, doorRow.zone_id);
+        const stub = getLockCoordinatorStub(
+          params.env,
+          params.orgId,
+          doorRow.zone_id,
+        );
         const st = await stub.getDoorStatus(
           params.orgId,
           doorRow.zone_id,
@@ -432,99 +1450,141 @@ export async function executeZeroTrustDoorAccess(params: {
       }
 
       const isLockdown =
-        currentState === 'LOCKDOWN' ||
-        zoneRow?.status === 'lockdown';
+        currentState === 'LOCKDOWN' || zoneRow?.status === 'lockdown';
       const transition: LockTransitionOutcome = isLockdown
         ? 'NONE_LOCKDOWN'
         : 'NONE_DENIED';
-      const internalReason = pdpResult.reasonCodes[0] ?? 'access_denied';
+      const internalReason = !pdpContextMatches
+        ? 'pdp_context_mismatch'
+        : (pdpResult.reasonCodes?.[0] ?? 'access_denied');
+      const externalReason = isLockdown ? 'zone_lockdown_active' : 'access_denied';
 
-      if (!existingHistory) {
-        await recordLockHistoryRow(params.env.DB, {
+      return finalizeAccessRequestOutcome(
+        params.env.DB,
+        {
           orgId: params.orgId,
-          requestId,
-          decisionId: pdpResult.decisionId,
           actorAdminId: params.actorAdminId,
           employeeId: device.employeeId,
           deviceId: device.deviceId,
           doorId: doorRow.id,
           zoneId: doorRow.zone_id,
+          attemptGeneration: activeGeneration,
+          nowSec,
+        },
+        {
+          requestId,
+          decisionId: validPdpDecisionId,
           accessDecision: 'DENY',
           lockTransition: transition,
           resultingState: currentState,
-          reasonCode: internalReason,
-          recordedAtSec: nowSec,
-        });
-      }
-
-      return {
-        status: 403,
-        body: {
-          requestId,
-          decisionId: pdpResult.decisionId,
-          decision: 'DENY',
-          orgId: params.orgId,
-          doorId: doorRow.id,
-          zoneId: doorRow.zone_id,
-          doorState: currentState,
-          lockTransition: transition,
           relockAt: null,
-          reasonCode: isLockdown ? 'zone_lockdown_active' : 'access_denied',
-          recordedAt: nowSec,
+          internalReason,
+          externalReason,
+          httpStatus: 403,
+          doCommitted: false,
         },
-      };
+      );
     }
 
-    // PDP returned ALLOW -> verify door registry and execute serialized LockCoordinatorDO unlock
+    // Exact PDP ALLOW verified -> check door active status
     if (doorRow.status !== 'active') {
-      await recordLockHistoryRow(params.env.DB, {
-        orgId: params.orgId,
-        requestId,
-        decisionId: pdpResult.decisionId,
-        actorAdminId: params.actorAdminId,
-        employeeId: device.employeeId,
-        deviceId: device.deviceId,
-        doorId: doorRow.id,
-        zoneId: doorRow.zone_id,
-        accessDecision: 'ALLOW',
-        lockTransition: 'NONE_DOOR_INACTIVE',
-        resultingState: 'LOCKED',
-        reasonCode: 'door_inactive',
-        recordedAtSec: nowSec,
-      });
-      return {
-        status: 403,
-        body: {
-          requestId,
-          decisionId: pdpResult.decisionId,
-          decision: 'ALLOW',
+      return finalizeAccessRequestOutcome(
+        params.env.DB,
+        {
           orgId: params.orgId,
+          actorAdminId: params.actorAdminId,
+          employeeId: device.employeeId,
+          deviceId: device.deviceId,
           doorId: doorRow.id,
           zoneId: doorRow.zone_id,
-          doorState: 'LOCKED',
-          lockTransition: 'NONE_DOOR_INACTIVE',
-          relockAt: null,
-          reasonCode: 'door_inactive',
-          recordedAt: nowSec,
+          attemptGeneration: activeGeneration,
+          nowSec,
         },
-      };
+        {
+          requestId,
+          decisionId: validPdpDecisionId,
+          accessDecision: 'ALLOW',
+          lockTransition: 'NONE_DOOR_INACTIVE',
+          resultingState: 'LOCKED',
+          relockAt: null,
+          internalReason: 'door_inactive',
+          externalReason: 'door_inactive',
+          httpStatus: 403,
+          doCommitted: false,
+        },
+      );
     }
 
-    const stub = getLockCoordinatorStub(params.env, params.orgId, doorRow.zone_id);
-    // Ensure door is synced into DO before commanding unlock (survives cold/fresh DO state)
-    const preStatus = await stub.getDoorStatus(
+    // Bind decisionId onto active reservation generation before calling DO
+    const bindDecisionRes = await params.env.DB.prepare(
+      `UPDATE lock_access_requests
+       SET decision_id = ?, updated_at = ?
+       WHERE org_id = ? AND request_id = ? AND attempt_generation = ? AND status = 'RESERVED'`,
+    )
+      .bind(
+        validPdpDecisionId,
+        nowSec,
+        params.orgId,
+        requestId,
+        activeGeneration,
+      )
+      .run();
+    if ((bindDecisionRes.meta?.changes ?? 0) !== 1) {
+      throw new HttpError(
+        409,
+        'stale_request_attempt',
+        'Request ownership was superseded before coordinator invocation',
+      );
+    }
+
+    const stub = getLockCoordinatorStub(
+      params.env,
       params.orgId,
       doorRow.zone_id,
-      doorRow.id,
-      nowMs,
     );
-    if (!preStatus.ok && preStatus.error === 'door_not_initialized_in_do') {
-      await syncDoorToCoordinator(
-        params.env,
-        doorRow,
-        zoneRow?.status ?? 'normal',
-        params.actorAdminId,
+
+    // Ensure door is synced into DO before commanding unlock; errors here occur before DO unlock runs
+    try {
+      const preStatus = await stub.getDoorStatus(
+        params.orgId,
+        doorRow.zone_id,
+        doorRow.id,
         nowMs,
+      );
+      if (!preStatus.ok && preStatus.error === 'door_not_initialized_in_do') {
+        await syncDoorToCoordinator(
+          params.env,
+          doorRow,
+          zoneRow?.status ?? 'normal',
+          params.actorAdminId,
+          nowMs,
+        );
+      }
+    } catch {
+      return finalizeAccessRequestOutcome(
+        params.env.DB,
+        {
+          orgId: params.orgId,
+          actorAdminId: params.actorAdminId,
+          employeeId: device.employeeId,
+          deviceId: device.deviceId,
+          doorId: doorRow.id,
+          zoneId: doorRow.zone_id,
+          attemptGeneration: activeGeneration,
+          nowSec,
+        },
+        {
+          requestId,
+          decisionId: validPdpDecisionId,
+          accessDecision: 'ALLOW',
+          lockTransition: 'NONE_FAILED_SAFE',
+          resultingState: 'LOCKED',
+          relockAt: null,
+          internalReason: 'lock_coordinator_unavailable',
+          externalReason: 'lock_coordinator_unavailable',
+          httpStatus: 503,
+          doCommitted: false,
+        },
       );
     }
 
@@ -535,86 +1595,97 @@ export async function executeZeroTrustDoorAccess(params: {
         zoneId: doorRow.zone_id,
         doorId: doorRow.id,
         requestId,
-        decisionId: pdpResult.decisionId,
+        decisionId: validPdpDecisionId,
         employeeId: device.employeeId,
         deviceId: device.deviceId,
+        requestFingerprint,
+        attemptGeneration: activeGeneration,
         relockTtlSec: doorRow.relock_ttl_sec,
         nowMs,
       });
     } catch {
-      await recordLockHistoryRow(params.env.DB, {
+      // Ambiguous DO RPC failure/timeout: DO may have committed -> persist AMBIGUOUS and reconcile
+      try {
+        await params.env.DB.prepare(
+          `UPDATE lock_access_requests
+           SET status = 'AMBIGUOUS', decision_id = ?, updated_at = ?
+           WHERE org_id = ? AND request_id = ? AND attempt_generation = ? AND status != 'FINALIZED'`,
+        )
+          .bind(
+            validPdpDecisionId,
+            nowSec,
+            params.orgId,
+            requestId,
+            activeGeneration,
+          )
+          .run();
+      } catch {
+        // Proceed to DO reconciliation attempt
+      }
+
+      return reconcileCoordinatorCommand(params.env, {
         orgId: params.orgId,
+        zoneId: doorRow.zone_id,
+        doorId: doorRow.id,
         requestId,
-        decisionId: pdpResult.decisionId,
+        requestFingerprint,
+        decisionId: validPdpDecisionId,
+        actorAdminId: params.actorAdminId,
+        employeeId: device.employeeId,
+        deviceId: device.deviceId,
+        attemptGeneration: activeGeneration,
+        nowMs,
+        nowSec,
+        wasAmbiguous: true,
+        isRetry: false,
+      });
+    }
+
+    if (unlockResult.staleAttempt) {
+      throw new HttpError(
+        409,
+        'stale_request_attempt',
+        'Stale worker attempt rejected by coordinator fence',
+      );
+    }
+
+    if (unlockResult.conflict) {
+      throw new HttpError(
+        409,
+        'request_id_conflict',
+        'requestId is already bound to a different door or request context',
+      );
+    }
+
+    const httpStatus = unlockResult.ok
+      ? 200
+      : httpStatusForLockTransition(unlockResult.lockTransition);
+
+    return finalizeAccessRequestOutcome(
+      params.env.DB,
+      {
+        orgId: params.orgId,
         actorAdminId: params.actorAdminId,
         employeeId: device.employeeId,
         deviceId: device.deviceId,
         doorId: doorRow.id,
         zoneId: doorRow.zone_id,
-        accessDecision: 'ALLOW',
-        lockTransition: 'NONE_FAILED_SAFE',
-        resultingState: 'LOCKED',
-        reasonCode: 'lock_coordinator_unavailable',
-        recordedAtSec: nowSec,
-      });
-      return {
-        status: 503,
-        body: {
-          requestId,
-          decisionId: pdpResult.decisionId,
-          decision: 'ALLOW',
-          orgId: params.orgId,
-          doorId: doorRow.id,
-          zoneId: doorRow.zone_id,
-          doorState: 'LOCKED',
-          lockTransition: 'NONE_FAILED_SAFE',
-          relockAt: null,
-          reasonCode: 'lock_coordinator_unavailable',
-          recordedAt: nowSec,
-        },
-      };
-    }
-
-    await recordLockHistoryRow(params.env.DB, {
-      orgId: params.orgId,
-      requestId,
-      decisionId: pdpResult.decisionId,
-      actorAdminId: params.actorAdminId,
-      employeeId: device.employeeId,
-      deviceId: device.deviceId,
-      doorId: doorRow.id,
-      zoneId: doorRow.zone_id,
-      accessDecision: 'ALLOW',
-      lockTransition: unlockResult.lockTransition,
-      resultingState: unlockResult.resultingState,
-      reasonCode: unlockResult.reasonCode,
-      recordedAtSec: nowSec,
-    });
-
-    const httpStatus = unlockResult.ok
-      ? 200
-      : unlockResult.lockTransition === 'NONE_ALREADY_UNLOCKED'
-        ? 409
-        : unlockResult.lockTransition === 'NONE_OFFLINE'
-          ? 503
-          : 403;
-
-    return {
-      status: httpStatus,
-      body: {
-        requestId,
-        decisionId: pdpResult.decisionId,
-        decision: 'ALLOW',
-        orgId: params.orgId,
-        doorId: doorRow.id,
-        zoneId: doorRow.zone_id,
-        doorState: unlockResult.resultingState,
-        lockTransition: unlockResult.lockTransition,
-        relockAt: unlockResult.relockAt,
-        reasonCode: unlockResult.reasonCode,
-        recordedAt: nowSec,
+        attemptGeneration: activeGeneration,
+        nowSec,
       },
-    };
+      {
+        requestId,
+        decisionId: validPdpDecisionId,
+        accessDecision: 'ALLOW',
+        lockTransition: unlockResult.lockTransition,
+        resultingState: unlockResult.resultingState,
+        relockAt: unlockResult.relockAt,
+        internalReason: unlockResult.reasonCode,
+        externalReason: unlockResult.reasonCode,
+        httpStatus,
+        doCommitted: true,
+      },
+    );
   } catch (err) {
     if (err instanceof HttpError) {
       throw err;
@@ -652,9 +1723,15 @@ export async function executeZeroTrustDoorAccess(params: {
             : 'LOCKED';
 
       try {
-        await recordLockHistoryRow(params.env.DB, {
+        const conflictCheck = await params.env.DB.prepare(
+          'SELECT id FROM lock_access_history WHERE org_id = ? AND request_id = ? LIMIT 1',
+        )
+          .bind(params.orgId, requestId)
+          .first<{ id: string }>();
+        const auditRequestId = conflictCheck ? `pep-${decisionId}` : requestId;
+        await recordLockHistoryRowStrict(params.env.DB, {
           orgId: params.orgId,
-          requestId,
+          requestId: auditRequestId,
           decisionId,
           actorAdminId: params.actorAdminId,
           employeeId: verifiedEmployeeId,
@@ -668,7 +1745,7 @@ export async function executeZeroTrustDoorAccess(params: {
           recordedAtSec: nowSec,
         });
       } catch {
-        // Ignore duplicate requestId insert error
+        // Never mask AuthError if audit insert fails
       }
 
       const externalCode = err.status === 401 ? err.code : 'access_denied';

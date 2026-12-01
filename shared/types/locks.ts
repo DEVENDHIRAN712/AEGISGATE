@@ -10,6 +10,7 @@ export type LockTransitionOutcome =
   | 'NONE_ALREADY_UNLOCKED'
   | 'NONE_DOOR_INACTIVE'
   | 'NONE_FAILED_SAFE'
+  | 'AMBIGUOUS_RECONCILIATION_REQUIRED'
   | 'LOCKED_TO_UNLOCKED';
 
 export type LockAdminActionType =
@@ -65,7 +66,7 @@ export interface LockAccessExecutionResponse {
   orgId: string;
   doorId: string;
   zoneId: string;
-  doorState: LockTwinState;
+  doorState: LockTwinState | 'UNKNOWN';
   lockTransition: LockTransitionOutcome;
   relockAt: number | null;
   reasonCode: string;
