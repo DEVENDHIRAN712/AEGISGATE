@@ -44,6 +44,8 @@ interface WsTelemetryAttachment {
   adminId: string;
   ticketId: string;
   expiresAtSec: number;
+  d1RevocationGen: number;
+  doGeneration: number;
 }
 
 export interface LockMutationResult {
@@ -75,19 +77,26 @@ function mapDoorStatus(
   orgId: string,
   zoneId: string,
   row: LockStateRow,
+  effectiveNowMs?: number,
 ): LockLiveStatus {
+  const expiredRelock =
+    effectiveNowMs !== undefined &&
+    row.lock_state === 'UNLOCKED' &&
+    row.relock_at !== null &&
+    row.relock_at <= effectiveNowMs;
+
   return {
     doorId: row.door_id,
     orgId,
     zoneId,
     name: row.name,
     registryStatus: row.registry_status,
-    lockState: row.lock_state,
+    lockState: expiredRelock ? 'LOCKED' : row.lock_state,
     relockTtlSec: row.relock_ttl_sec,
-    unlockedBy: row.unlocked_by,
-    unlockedDecisionId: row.unlocked_decision_id,
-    unlockedAt: row.unlocked_at,
-    relockAt: row.relock_at,
+    unlockedBy: expiredRelock ? null : row.unlocked_by,
+    unlockedDecisionId: expiredRelock ? null : row.unlocked_decision_id,
+    unlockedAt: expiredRelock ? null : row.unlocked_at,
+    relockAt: expiredRelock ? null : row.relock_at,
     lockdownReason: row.lockdown_reason,
     version: row.version,
     updatedAt: row.updated_at,
@@ -106,7 +115,73 @@ function mapDoorStatus(
  * - Strictly read-only WebSocket Hibernation telemetry push & lockdown disconnect.
  */
 export class LockCoordinatorDO extends DurableObject<Env> {
+  private static readonly MIN_RELOCK_TTL_SEC = 1;
+  private static readonly MAX_RELOCK_TTL_SEC = 300;
+  static readonly TELEMETRY_LEASE_TTL_MS = 4_000;
+  static readonly MAX_BROADCAST_D1_AUTH_AGE_MS = 2_000;
   private initialized = false;
+  private testClockOverrideMs: number | null = null;
+
+  private isProductionEnvironment(): boolean {
+    return (this.env.ENVIRONMENT ?? '').trim().toLowerCase() === 'production';
+  }
+
+  private isValidRelockTtlSec(value: unknown): value is number {
+    return (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      Number.isInteger(value) &&
+      value >= LockCoordinatorDO.MIN_RELOCK_TTL_SEC &&
+      value <= LockCoordinatorDO.MAX_RELOCK_TTL_SEC
+    );
+  }
+
+  private isValidTimestampMs(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  }
+
+  private getAuthoritativeNowMs(): number {
+    if (!this.isProductionEnvironment() && this.testClockOverrideMs !== null) {
+      return this.testClockOverrideMs;
+    }
+    return Date.now();
+  }
+
+  /**
+   * Resolves the clock timestamp for DO operations:
+   * - Always fails closed if a supplied `nowMs` is non-finite, zero, negative, or non-number.
+   * - In production, ignores caller-supplied `nowMs` and enforces the trusted DO clock (`Date.now()`).
+   * - In non-production tests, honors finite positive `suppliedNowMs` or `setTestClockMs`.
+   */
+  private resolveTrustedNowMs(
+    suppliedNowMs?: number,
+  ): { ok: true; nowMs: number } | { ok: false; error: string } {
+    if (suppliedNowMs !== undefined && !this.isValidTimestampMs(suppliedNowMs)) {
+      return { ok: false, error: 'invalid_clock_timestamp' };
+    }
+    if (this.isProductionEnvironment()) {
+      return { ok: true, nowMs: Date.now() };
+    }
+    return {
+      ok: true,
+      nowMs: suppliedNowMs ?? this.testClockOverrideMs ?? Date.now(),
+    };
+  }
+
+  async setTestClockMs(
+    nowMs: number | null,
+  ): Promise<{ ok: boolean; error?: string; nowMs?: number | null }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      if (this.isProductionEnvironment()) {
+        return { ok: false, error: 'test_clock_forbidden_in_production' };
+      }
+      if (nowMs !== null && !this.isValidTimestampMs(nowMs)) {
+        return { ok: false, error: 'invalid_clock_timestamp' };
+      }
+      this.testClockOverrideMs = nowMs;
+      return { ok: true, nowMs: this.testClockOverrideMs };
+    });
+  }
 
   private ensureSchema(): void {
     if (this.initialized) return;
@@ -181,6 +256,17 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         error_code TEXT,
         recorded_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS telemetry_control (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        telemetry_generation INTEGER NOT NULL DEFAULT 1,
+        d1_revocation_gen INTEGER NOT NULL DEFAULT 1,
+        pending_revocation INTEGER NOT NULL DEFAULT 0,
+        lease_until_ms INTEGER NOT NULL DEFAULT 0,
+        last_revoked_at_ms INTEGER,
+        last_revoked_reason TEXT
+      );
+      INSERT OR IGNORE INTO telemetry_control (id, telemetry_generation, d1_revocation_gen, pending_revocation, lease_until_ms) VALUES (1, 1, 1, 0, 0);
     `);
     this.ctx.storage.transactionSync(() => {
       const cmdCols = new Set(
@@ -233,6 +319,28 @@ export class LockCoordinatorDO extends DurableObject<Env> {
           'ALTER TABLE lock_admin_intent_log ADD COLUMN op_fingerprint TEXT',
         );
       }
+
+      const telemetryCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>('PRAGMA table_info(telemetry_control)')
+          .toArray()
+          .map((c) => c.name),
+      );
+      if (!telemetryCols.has('d1_revocation_gen')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE telemetry_control ADD COLUMN d1_revocation_gen INTEGER NOT NULL DEFAULT 1',
+        );
+      }
+      if (!telemetryCols.has('pending_revocation')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE telemetry_control ADD COLUMN pending_revocation INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+      if (!telemetryCols.has('lease_until_ms')) {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE telemetry_control ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0',
+        );
+      }
     });
     this.initialized = true;
   }
@@ -242,11 +350,25 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     zoneId: string,
     nowMs: number,
   ): { ok: true; orgId: string; zoneId: string } | { ok: false; error: string } {
-    const cleanOrg = orgId.trim();
-    const cleanZone = zoneId.trim();
-    if (!cleanOrg || !cleanZone) {
+    if (
+      typeof orgId !== 'string' ||
+      typeof zoneId !== 'string' ||
+      orgId.trim() !== orgId ||
+      zoneId.trim() !== zoneId ||
+      orgId.length === 0 ||
+      zoneId.length === 0 ||
+      orgId.length > 128 ||
+      zoneId.length > 128 ||
+      /[\x00-\x1f\x7f]/.test(orgId) ||
+      /[\x00-\x1f\x7f]/.test(zoneId)
+    ) {
       return { ok: false, error: 'do_identity_missing' };
     }
+    if (!this.isValidTimestampMs(nowMs)) {
+      return { ok: false, error: 'invalid_clock_timestamp' };
+    }
+    const cleanOrg = orgId;
+    const cleanZone = zoneId;
 
     const existing = this.ctx.storage.sql
       .exec<{ org_id: string; zone_id: string }>(
@@ -355,10 +477,16 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     }
   }
 
-  private async recoverExpiredAndMissingAlarms(nowMs: number): Promise<LockLiveStatus[]> {
+  private async recoverExpiredAndMissingAlarms(nowMs: number): Promise<{
+    relocked: LockLiveStatus[];
+    broadcasts: Array<Record<string, unknown>>;
+  }> {
     let relocked: LockLiveStatus[] = [];
+    let broadcasts: Array<Record<string, unknown>> = [];
     this.ctx.storage.transactionSync(() => {
-      relocked = this.processExpiredRelocks(nowMs);
+      const res = this.processExpiredRelocks(nowMs);
+      relocked = res.relocked;
+      broadcasts = res.broadcasts;
     });
     const nextRelock = this.getNextRelockDeadlineMs();
     if (nextRelock !== null) {
@@ -366,12 +494,15 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     } else if (relocked.length > 0 || (await this.ctx.storage.getAlarm()) !== null) {
       await this.ctx.storage.deleteAlarm();
     }
-    return relocked;
+    return { relocked, broadcasts };
   }
 
-  private processExpiredRelocks(nowMs: number): LockLiveStatus[] {
+  private processExpiredRelocks(nowMs: number): {
+    relocked: LockLiveStatus[];
+    broadcasts: Array<Record<string, unknown>>;
+  } {
     const bound = this.getBoundIdentity();
-    if (!bound) return [];
+    if (!bound) return { relocked: [], broadcasts: [] };
 
     const dueRows = this.ctx.storage.sql
       .exec<LockStateRow>(
@@ -382,6 +513,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       .toArray();
 
     const relocked: LockLiveStatus[] = [];
+    const broadcasts: Array<Record<string, unknown>> = [];
     for (const row of dueRows) {
       const nextVer = row.version + 1;
       this.ctx.storage.sql.exec(
@@ -418,7 +550,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       if (updated) {
         const mapped = mapDoorStatus(bound.orgId, bound.zoneId, updated);
         relocked.push(mapped);
-        this.broadcastTelemetry({
+        broadcasts.push({
           type: 'lock_state_changed',
           event: 'AUTO_RELOCK',
           door: mapped,
@@ -426,38 +558,464 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         });
       }
     }
-    return relocked;
+    return { relocked, broadcasts };
   }
 
-  private broadcastTelemetry(payload: Record<string, unknown>): void {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const frame = JSON.stringify(payload);
+  private async fetchD1ZoneTelemetryAuth(
+    orgId: string,
+    zoneId: string,
+    leaseOpts?: {
+      renewLease?: boolean;
+      expectedD1Gen?: number;
+      leaseTargetMs?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    zoneStatus?: string;
+    telemetryRevocationGen: number;
+    telemetryRevocationPending: boolean;
+    telemetryLeaseUntilMs: number;
+  }> {
+    try {
+      type ZoneAuthRow = {
+        status: string;
+        telemetry_revocation_gen: number;
+        telemetry_revocation_pending: number | null;
+        telemetry_lease_until_ms: number | null;
+      };
+      let row: ZoneAuthRow | null = null;
+      if (leaseOpts?.renewLease && leaseOpts.leaseTargetMs !== undefined) {
+        const results = await this.env.DB.batch([
+          this.env.DB.prepare(
+            `UPDATE zones
+             SET telemetry_lease_until_ms = CASE
+                   WHEN telemetry_lease_until_ms < ? THEN ?
+                   ELSE telemetry_lease_until_ms
+                 END
+             WHERE id = ?
+               AND org_id = ?
+               AND status = 'normal'
+               AND telemetry_revocation_pending = 0
+               AND (? IS NULL OR telemetry_revocation_gen = ?)`,
+          ).bind(
+            leaseOpts.leaseTargetMs,
+            leaseOpts.leaseTargetMs,
+            zoneId,
+            orgId,
+            leaseOpts.expectedD1Gen ?? null,
+            leaseOpts.expectedD1Gen ?? null,
+          ),
+          this.env.DB.prepare(
+            `SELECT status, telemetry_revocation_gen, telemetry_revocation_pending, telemetry_lease_until_ms
+             FROM zones WHERE id = ? AND org_id = ? LIMIT 1`,
+          ).bind(zoneId, orgId),
+        ]);
+        const selectRes = results[1] as D1Result<ZoneAuthRow> | undefined;
+        row = selectRes?.results?.[0] ?? null;
+      } else {
+        row = await this.env.DB.prepare(
+          `SELECT status, telemetry_revocation_gen, telemetry_revocation_pending, telemetry_lease_until_ms
+           FROM zones WHERE id = ? AND org_id = ? LIMIT 1`,
+        )
+          .bind(zoneId, orgId)
+          .first<ZoneAuthRow>();
+      }
+      if (!row) {
+        return {
+          ok: false,
+          telemetryRevocationGen: 0,
+          telemetryRevocationPending: false,
+          telemetryLeaseUntilMs: 0,
+        };
+      }
+      return {
+        ok: true,
+        zoneStatus: row.status,
+        telemetryRevocationGen: Number(row.telemetry_revocation_gen ?? 1),
+        telemetryRevocationPending: Number(row.telemetry_revocation_pending ?? 0) === 1,
+        telemetryLeaseUntilMs: Number(row.telemetry_lease_until_ms ?? 0),
+      };
+    } catch {
+      return {
+        ok: false,
+        telemetryRevocationGen: 0,
+        telemetryRevocationPending: false,
+        telemetryLeaseUntilMs: 0,
+      };
+    }
+  }
+
+  private updateDoTelemetryLease(leaseUntilMs: number): void {
+    this.ctx.storage.sql.exec(
+      'UPDATE telemetry_control SET lease_until_ms = ? WHERE id = 1',
+      leaseUntilMs,
+    );
+  }
+
+  private applyD1ReconciliationInTx(
+    d1Gen: number,
+    nowMs: number,
+    clearPendingIfBarrierMatches = true,
+  ): { reconciled: boolean; ctrl: ReturnType<LockCoordinatorDO['getTelemetryControlRow']> } {
+    const ctrl = this.getTelemetryControlRow();
+    let reconciled = false;
+    if (d1Gen > ctrl.d1_revocation_gen) {
+      this.ctx.storage.transactionSync(() => {
+        if (ctrl.pending_revocation === 1) {
+          this.ctx.storage.sql.exec(
+            `UPDATE telemetry_control
+             SET d1_revocation_gen = ?,
+                 pending_revocation = CASE WHEN ? THEN 0 ELSE pending_revocation END,
+                 lease_until_ms = 0
+             WHERE id = 1`,
+            d1Gen,
+            clearPendingIfBarrierMatches ? 1 : 0,
+          );
+        } else {
+          this.bumpTelemetryGeneration('d1_revocation_reconciled', nowMs, d1Gen);
+          this.appendRingEvent({
+            doorId: null,
+            eventType: 'TELEMETRY_REVOKED',
+            prevState: null,
+            nextState: 'LOCKED',
+            actorId: null,
+            decisionId: null,
+            reasonCode: 'd1_revocation_reconciled',
+            occurredAt: nowMs,
+          });
+        }
+      });
+      reconciled = true;
+    }
+    return { reconciled, ctrl: this.getTelemetryControlRow() };
+  }
+
+  private async reconcileAuthoritativeRevocation(
+    orgId: string,
+    zoneId: string,
+    nowMs: number,
+    options: { renewLease?: boolean } = {},
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    zoneStatus?: string;
+    d1RevocationGen: number;
+    doGeneration: number;
+    leaseUntilMs: number;
+    reconciled?: boolean;
+  }> {
+    const renewLease = options.renewLease === true;
+    let d1Res = await this.fetchD1ZoneTelemetryAuth(
+      orgId,
+      zoneId,
+      renewLease
+        ? {
+            renewLease: true,
+            leaseTargetMs: nowMs + LockCoordinatorDO.TELEMETRY_LEASE_TTL_MS,
+          }
+        : undefined,
+    );
+    const curCtrl = this.getTelemetryControlRow();
+    if (!d1Res.ok) {
+      this.updateDoTelemetryLease(0);
+      return {
+        ok: false,
+        error: 'authorization_unavailable',
+        d1RevocationGen: curCtrl.d1_revocation_gen,
+        doGeneration: curCtrl.telemetry_generation,
+        leaseUntilMs: 0,
+      };
+    }
+
+    const { reconciled, ctrl } = this.applyD1ReconciliationInTx(
+      d1Res.telemetryRevocationGen,
+      nowMs,
+      true,
+    );
+
+    if (ctrl.pending_revocation === 1) {
+      // DO barrier was established, but matching D1 revocation has not committed yet -> fail closed!
+      this.updateDoTelemetryLease(0);
+      return {
+        ok: false,
+        error: 'telemetry_revocation_pending',
+        d1RevocationGen: ctrl.d1_revocation_gen,
+        doGeneration: ctrl.telemetry_generation,
+        leaseUntilMs: 0,
+        reconciled,
+      };
+    }
+
+    if (d1Res.telemetryRevocationPending) {
+      try {
+        await this.env.DB.prepare(
+          `UPDATE zones SET telemetry_revocation_pending = 0, telemetry_lease_until_ms = 0
+           WHERE id = ? AND org_id = ? AND telemetry_revocation_gen <= ?`,
+        )
+          .bind(zoneId, orgId, ctrl.d1_revocation_gen)
+          .run();
+        if (renewLease && d1Res.zoneStatus === 'normal') {
+          d1Res = await this.fetchD1ZoneTelemetryAuth(orgId, zoneId, {
+            renewLease: true,
+            expectedD1Gen: ctrl.d1_revocation_gen,
+            leaseTargetMs: nowMs + LockCoordinatorDO.TELEMETRY_LEASE_TTL_MS,
+          });
+        } else {
+          d1Res = { ...d1Res, telemetryRevocationPending: false, telemetryLeaseUntilMs: 0 };
+        }
+      } catch {
+        // Best-effort clear; DO state is already authoritative
+      }
+    }
+
+    if (!d1Res.ok) {
+      this.updateDoTelemetryLease(0);
+      return {
+        ok: false,
+        error: 'authorization_unavailable',
+        d1RevocationGen: ctrl.d1_revocation_gen,
+        doGeneration: ctrl.telemetry_generation,
+        leaseUntilMs: 0,
+        reconciled,
+      };
+    }
+
+    const effectiveLeaseUntilMs =
+      d1Res.zoneStatus === 'normal' && !d1Res.telemetryRevocationPending
+        ? d1Res.telemetryLeaseUntilMs
+        : 0;
+    this.updateDoTelemetryLease(effectiveLeaseUntilMs);
+
+    return {
+      ok: true,
+      zoneStatus: d1Res.zoneStatus,
+      d1RevocationGen: ctrl.d1_revocation_gen,
+      doGeneration: ctrl.telemetry_generation,
+      leaseUntilMs: effectiveLeaseUntilMs,
+      reconciled,
+    };
+  }
+
+  private async broadcastTelemetry(payload: Record<string, unknown>): Promise<void> {
+    // Phase 1 (inside blockConcurrencyWhile): snapshot barrier & lease state without blocking during D1 RTT
+    const pre = await this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const nowMs = this.getAuthoritativeNowMs();
+      const sockets = this.ctx.getWebSockets();
+      if (sockets.length === 0) return { shouldQuery: false as const };
+
+      const bound = this.getBoundIdentity();
+      if (!bound) {
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(1011, 'authorization_unavailable');
+        return { shouldQuery: false as const };
+      }
+
+      const ctrl = this.getTelemetryControlRow();
+      if (ctrl.pending_revocation === 1) {
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(4003, 'telemetry_access_revoked');
+        return { shouldQuery: false as const };
+      }
+
+      // Do not close idle sockets merely because the cached DO lease expired; proceed to Phase 2
+      // to obtain fresh D1 authorization & conditional lease renewal (failing closed in Phase 3 on error/revocation).
+      return {
+        shouldQuery: true as const,
+        orgId: bound.orgId,
+        zoneId: bound.zoneId,
+        startDoGen: ctrl.telemetry_generation,
+        startD1Gen: ctrl.d1_revocation_gen,
+        authStartedAtMs: nowMs,
+      };
+    });
+
+    if (!pre.shouldQuery) return;
+
+    // Phase 2 (OUTSIDE blockConcurrencyWhile): renew/fetch authoritative D1 revocation & lease state.
+    // Releasing blockConcurrencyWhile here prevents deadlock if a revocation barrier races with D1 I/O.
+    const d1Res = await this.fetchD1ZoneTelemetryAuth(pre.orgId, pre.zoneId, {
+      renewLease: true,
+      expectedD1Gen: pre.startD1Gen,
+      leaseTargetMs: pre.authStartedAtMs + LockCoordinatorDO.TELEMETRY_LEASE_TTL_MS,
+    });
+
+    // Phase 3 (re-acquire blockConcurrencyWhile): revalidate DO barrier, lease, and D1 auth age BEFORE sending any frame!
+    let clearD1PendingGen: number | null = null;
+    await this.ctx.blockConcurrencyWhile(async () => {
+      const nowMs = this.getAuthoritativeNowMs();
+      const nowSec = Math.floor(nowMs / 1000);
+      const currentSockets = this.ctx.getWebSockets();
+      let ctrl = this.getTelemetryControlRow();
+
+      // Guard 1: A DO revocation barrier executed while we awaited D1 -> ABORT DELIVERY (zero stale frames)
+      if (
+        ctrl.telemetry_generation !== pre.startDoGen ||
+        ctrl.pending_revocation === 1
+      ) {
+        if (d1Res.ok && d1Res.telemetryRevocationGen > ctrl.d1_revocation_gen) {
+          this.applyD1ReconciliationInTx(d1Res.telemetryRevocationGen, nowMs, true);
+        }
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(4003, 'telemetry_access_revoked');
+        return;
+      }
+
+      // Guard 2: D1 unavailable or lease renewal failed -> FAIL CLOSED
+      if (!d1Res.ok) {
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(1011, 'authorization_unavailable');
+        return;
+      }
+
+      // Guard 3: D1 advanced revocation generation, flagged pending disconnect, or left 'normal'
+      if (
+        d1Res.zoneStatus !== 'normal' ||
+        d1Res.telemetryRevocationPending ||
+        d1Res.telemetryRevocationGen > ctrl.d1_revocation_gen
+      ) {
+        if (d1Res.telemetryRevocationGen > ctrl.d1_revocation_gen) {
+          ctrl = this.applyD1ReconciliationInTx(
+            d1Res.telemetryRevocationGen,
+            nowMs,
+            true,
+          ).ctrl;
+        }
+        if (d1Res.telemetryRevocationPending) {
+          clearD1PendingGen = ctrl.d1_revocation_gen;
+        }
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(
+          4003,
+          d1Res.zoneStatus !== 'normal'
+            ? 'zone_unavailable'
+            : 'telemetry_access_revoked',
+        );
+        return;
+      }
+
+      // Guard 3b: Enforce bounded telemetry lease and maximum age of the D1 authorization snapshot
+      const authAgeMs = nowMs - pre.authStartedAtMs;
+      if (
+        authAgeMs < 0 ||
+        authAgeMs > LockCoordinatorDO.MAX_BROADCAST_D1_AUTH_AGE_MS ||
+        !Number.isFinite(d1Res.telemetryLeaseUntilMs) ||
+        d1Res.telemetryLeaseUntilMs <= nowMs
+      ) {
+        this.updateDoTelemetryLease(0);
+        this.closeAllTelemetry(4003, 'telemetry_lease_expired');
+        return;
+      }
+
+      // Sync renewed D1 lease into DO SQLite before sending frames
+      this.updateDoTelemetryLease(d1Res.telemetryLeaseUntilMs);
+
+      // Guard 4: Synchronously validate every socket attachment and send without any further await
+      const frame = JSON.stringify(payload);
+      for (const ws of currentSockets) {
+        const att = ws.deserializeAttachment() as WsTelemetryAttachment | null;
+        if (!att) {
+          try {
+            ws.close(4003, 'invalid_telemetry_session');
+          } catch {
+            // Ignore close error
+          }
+          continue;
+        }
+        if (nowSec > att.expiresAtSec) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'telemetry_closed',
+                reason: 'ticket_expired',
+              }),
+            );
+          } catch {
+            // Ignore send error
+          }
+          try {
+            ws.close(4001, 'ticket_expired');
+          } catch {
+            // Ignore close error
+          }
+          continue;
+        }
+        if (
+          att.d1RevocationGen < ctrl.d1_revocation_gen ||
+          att.doGeneration < ctrl.telemetry_generation
+        ) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'telemetry_closed',
+                reason: 'telemetry_access_revoked',
+              }),
+            );
+          } catch {
+            // Ignore send error
+          }
+          try {
+            ws.close(4003, 'telemetry_access_revoked');
+          } catch {
+            // Ignore close error
+          }
+          continue;
+        }
+        try {
+          ws.send(frame);
+        } catch {
+          // Ignore stale client socket errors
+        }
+      }
+    });
+
+    if (clearD1PendingGen !== null) {
+      try {
+        await this.env.DB.prepare(
+          `UPDATE zones SET telemetry_revocation_pending = 0, telemetry_lease_until_ms = 0
+           WHERE id = ? AND org_id = ? AND telemetry_revocation_gen <= ?`,
+        )
+          .bind(pre.zoneId, pre.orgId, clearD1PendingGen)
+          .run();
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  private closeStaleTelemetrySockets(
+    d1RevocationGen: number,
+    doGeneration: number,
+    forceCloseAll = false,
+  ): number {
+    let closedCount = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as WsTelemetryAttachment | null;
-      if (att && nowSec > att.expiresAtSec) {
+      if (
+        forceCloseAll ||
+        !att ||
+        att.d1RevocationGen < d1RevocationGen ||
+        att.doGeneration < doGeneration
+      ) {
         try {
           ws.send(
             JSON.stringify({
               type: 'telemetry_closed',
-              reason: 'ticket_expired',
+              reason: 'telemetry_access_revoked',
             }),
           );
         } catch {
-          // Ignore send errors on closing socket
+          // Ignore send error
         }
         try {
-          ws.close(4001, 'ticket_expired');
+          ws.close(4003, 'telemetry_access_revoked');
         } catch {
-          // Ignore already closed
+          // Ignore close error
         }
-        continue;
-      }
-      try {
-        ws.send(frame);
-      } catch {
-        // Ignore stale client socket errors
+        closedCount += 1;
       }
     }
+    return closedCount;
   }
 
   private closeAllTelemetry(code: number, reason: string): void {
@@ -493,12 +1051,15 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     actionType?: LockAdminActionType;
     doorId?: string | null;
     actorAdminId?: string;
+    opFingerprint?: string | null;
     affectedDoorsCount?: number;
     errorCode?: string | null;
   }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error, found: false };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error, found: false };
 
@@ -510,6 +1071,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
           door_id: string | null;
           actor_admin_id: string;
           action_type: LockAdminActionType;
+          op_fingerprint: string | null;
           status: 'COMMITTED' | 'REJECTED' | 'CANCELLED';
           affected_doors_count: number;
           error_code: string | null;
@@ -532,6 +1094,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         actionType: row.action_type,
         doorId: row.door_id,
         actorAdminId: row.actor_admin_id,
+        opFingerprint: row.op_fingerprint,
         affectedDoorsCount: row.affected_doors_count,
         errorCode: row.error_code,
       };
@@ -555,7 +1118,9 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error };
 
@@ -716,14 +1281,22 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     actionType?: LockAdminActionType;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; door?: LockLiveStatus }> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    const syncRes: {
+      ok: boolean;
+      error?: string;
+      door?: LockLiveStatus;
+      _broadcast?: Record<string, unknown>;
+    } = await this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) {
+        return { ok: false, error: clock.error };
+      }
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) {
         return { ok: false, error: scope.error };
       }
-
       const opFingerprint = `${input.name}|${input.registryStatus}|${input.relockTtlSec}|${input.offlineMode ? 1 : 0}|${input.zoneInLockdown ? 1 : 0}`;
       const existingRows = this.ctx.storage.sql
         .exec<LockStateRow>(
@@ -757,6 +1330,23 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         if (existingRows.length > 0) {
           return { ok: true, door: mapDoorStatus(scope.orgId, scope.zoneId, existingRows[0]) };
         }
+      }
+
+      if (!this.isValidRelockTtlSec(input.relockTtlSec)) {
+        this.recordAdminIntentOutcome({
+          intentId: input.intentId,
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          doorId: input.doorId,
+          actorAdminId: input.actorAdminId,
+          actionType: resolvedActionType,
+          opFingerprint,
+          status: 'REJECTED',
+          affectedDoorsCount: 0,
+          errorCode: 'invalid_relock_ttl',
+          nowMs,
+        });
+        return { ok: false, error: 'invalid_relock_ttl' };
       }
 
       let needAlarmReschedule = false;
@@ -873,28 +1463,306 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         return { ok: false, error: 'do_transaction_failed' };
       }
 
-      if (needAlarmReschedule) {
-        try {
-          await this.rescheduleNextRelockAlarm();
-        } catch {
-          // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
-        }
+    if (needAlarmReschedule) {
+      try {
+        await this.rescheduleNextRelockAlarm(nowMs);
+      } catch {
+        // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
       }
+    }
 
-      const row = this.ctx.storage.sql
-        .exec<LockStateRow>(
-          'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
-          input.doorId,
-        )
-        .toArray()[0];
-      const door = mapDoorStatus(scope.orgId, scope.zoneId, row);
-      this.broadcastTelemetry({
+    const row = this.ctx.storage.sql
+      .exec<LockStateRow>(
+        'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
+        input.doorId,
+      )
+      .toArray()[0];
+    const door = mapDoorStatus(scope.orgId, scope.zoneId, row);
+    return {
+      ok: true,
+      door,
+      _broadcast: {
         type: 'lock_state_changed',
         event: existingRows.length === 0 ? 'DOOR_REGISTERED' : 'DOOR_UPDATED',
         door,
         timestamp: nowMs,
+      } as Record<string, unknown>,
+    };
+  });
+  if (syncRes._broadcast) {
+    await this.broadcastTelemetry(syncRes._broadcast);
+  }
+  return { ok: syncRes.ok, error: syncRes.error, door: syncRes.door };
+}
+
+  private getTelemetryControlRow(): {
+    telemetry_generation: number;
+    d1_revocation_gen: number;
+    pending_revocation: number;
+    lease_until_ms: number;
+    last_revoked_at_ms: number | null;
+    last_revoked_reason: string | null;
+  } {
+    return (
+      this.ctx.storage.sql
+        .exec<{
+          telemetry_generation: number;
+          d1_revocation_gen: number;
+          pending_revocation: number;
+          lease_until_ms: number;
+          last_revoked_at_ms: number | null;
+          last_revoked_reason: string | null;
+        }>(
+          'SELECT telemetry_generation, d1_revocation_gen, pending_revocation, lease_until_ms, last_revoked_at_ms, last_revoked_reason FROM telemetry_control WHERE id = 1 LIMIT 1',
+        )
+        .toArray()[0] ?? {
+        telemetry_generation: 1,
+        d1_revocation_gen: 1,
+        pending_revocation: 0,
+        lease_until_ms: 0,
+        last_revoked_at_ms: null,
+        last_revoked_reason: null,
+      }
+    );
+  }
+
+  private bumpTelemetryGeneration(
+    reason: string,
+    nowMs: number,
+    d1RevocationGen?: number,
+    pendingRevocation?: 0 | 1,
+  ): number {
+    this.ctx.storage.sql.exec(
+      `UPDATE telemetry_control
+       SET telemetry_generation = telemetry_generation + 1,
+           d1_revocation_gen = CASE
+             WHEN ? IS NOT NULL AND ? > d1_revocation_gen THEN ?
+             ELSE d1_revocation_gen
+           END,
+           pending_revocation = COALESCE(?, pending_revocation),
+           lease_until_ms = 0,
+           last_revoked_at_ms = ?,
+           last_revoked_reason = ?
+       WHERE id = 1`,
+      d1RevocationGen ?? null,
+      d1RevocationGen ?? null,
+      d1RevocationGen ?? null,
+      pendingRevocation ?? null,
+      nowMs,
+      reason,
+    );
+    return this.getTelemetryControlRow().telemetry_generation;
+  }
+
+  async beginTelemetryRevocationBarrier(
+    orgId: string,
+    zoneId: string,
+    reason: string,
+    nowMs?: number,
+    actorAdminId?: string,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    closedCount: number;
+    barrierGeneration: number;
+    d1RevocationGen: number;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) {
+        return {
+          ok: false,
+          error: clock.error,
+          closedCount: 0,
+          barrierGeneration: 0,
+          d1RevocationGen: 0,
+        };
+      }
+      const effectiveNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, effectiveNowMs);
+      if (!scope.ok) {
+        return {
+          ok: false,
+          error: scope.error,
+          closedCount: 0,
+          barrierGeneration: 0,
+          d1RevocationGen: 0,
+        };
+      }
+
+      let ctrl = this.getTelemetryControlRow();
+      this.ctx.storage.transactionSync(() => {
+        if (ctrl.pending_revocation === 0) {
+          this.bumpTelemetryGeneration(reason, effectiveNowMs, undefined, 1);
+          this.appendRingEvent({
+            doorId: null,
+            eventType: 'TELEMETRY_REVOKED',
+            prevState: null,
+            nextState: 'LOCKED',
+            actorId: actorAdminId ?? null,
+            decisionId: null,
+            reasonCode: reason,
+            occurredAt: effectiveNowMs,
+          });
+        }
       });
-      return { ok: true, door };
+
+      ctrl = this.getTelemetryControlRow();
+      const closedCount = this.ctx.getWebSockets().length;
+      this.closeAllTelemetry(4003, reason);
+      return {
+        ok: true,
+        closedCount,
+        barrierGeneration: ctrl.telemetry_generation,
+        d1RevocationGen: ctrl.d1_revocation_gen,
+      };
+    });
+  }
+
+  async completeTelemetryRevocation(
+    orgId: string,
+    zoneId: string,
+    d1RevocationGen: number,
+    barrierGeneration: number,
+    _nowMs?: number,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    telemetryGeneration?: number;
+    d1RevocationGen?: number;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const clock = this.resolveTrustedNowMs(_nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error };
+      const scope = this.verifyBoundScope(orgId, zoneId, clock.nowMs);
+      if (!scope.ok) return { ok: false, error: scope.error };
+
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE telemetry_control
+           SET d1_revocation_gen = CASE
+                 WHEN ? > d1_revocation_gen THEN ?
+                 ELSE d1_revocation_gen
+               END,
+               pending_revocation = CASE
+                 WHEN telemetry_generation <= ? THEN 0
+                 ELSE pending_revocation
+               END,
+               lease_until_ms = 0
+           WHERE id = 1`,
+          d1RevocationGen,
+          d1RevocationGen,
+          barrierGeneration,
+        );
+      });
+
+      const ctrl = this.getTelemetryControlRow();
+      this.closeStaleTelemetrySockets(
+        ctrl.d1_revocation_gen,
+        ctrl.telemetry_generation,
+      );
+
+      return {
+        ok: true,
+        telemetryGeneration: ctrl.telemetry_generation,
+        d1RevocationGen: ctrl.d1_revocation_gen,
+      };
+    });
+  }
+
+  async reconcileTelemetryRevocation(
+    orgId: string,
+    zoneId: string,
+    nowMs?: number,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    d1RevocationGen?: number;
+    telemetryGeneration?: number;
+    closedCount: number;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error, closedCount: 0 };
+      const trustedNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, trustedNowMs);
+      if (!scope.ok) return { ok: false, error: scope.error, closedCount: 0 };
+
+      const auth = await this.reconcileAuthoritativeRevocation(
+        scope.orgId,
+        scope.zoneId,
+        trustedNowMs,
+      );
+      if (!auth.ok) {
+        this.closeAllTelemetry(
+          auth.error === 'telemetry_revocation_pending' ? 4003 : 1011,
+          auth.error ?? 'authorization_unavailable',
+        );
+        return {
+          ok: false,
+          error: auth.error ?? 'authorization_unavailable',
+          closedCount: 0,
+        };
+      }
+
+      const closedCount = this.closeStaleTelemetrySockets(
+        auth.d1RevocationGen,
+        auth.doGeneration,
+        auth.zoneStatus !== 'normal',
+      );
+
+      return {
+        ok: true,
+        d1RevocationGen: auth.d1RevocationGen,
+        telemetryGeneration: auth.doGeneration,
+        closedCount,
+      };
+    });
+  }
+
+  async getTelemetryGeneration(
+    orgId: string,
+    zoneId: string,
+    nowMs?: number,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    telemetryGeneration?: number;
+    d1RevocationGen?: number;
+    zoneInLockdown?: boolean;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error };
+      const trustedNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, trustedNowMs);
+      if (!scope.ok) return { ok: false, error: scope.error };
+
+      const auth = await this.reconcileAuthoritativeRevocation(
+        scope.orgId,
+        scope.zoneId,
+        trustedNowMs,
+      );
+      if (!auth.ok) {
+        return { ok: false, error: auth.error ?? 'authorization_unavailable' };
+      }
+
+      const lockdownRow = this.ctx.storage.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM locks_state WHERE lock_state = 'LOCKDOWN' LIMIT 1",
+        )
+        .toArray()[0];
+
+      return {
+        ok: true,
+        telemetryGeneration: auth.doGeneration,
+        d1RevocationGen: auth.d1RevocationGen,
+        zoneInLockdown: Boolean(lockdownRow) || auth.zoneStatus !== 'normal',
+      };
     });
   }
 
@@ -902,19 +1770,17 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     orgId: string,
     zoneId: string,
     doorId: string,
-    nowMs = Date.now(),
+    nowMs?: number,
   ): Promise<{ ok: boolean; error?: string; door?: LockLiveStatus }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error };
+      const trustedNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, trustedNowMs);
       if (!scope.ok) return { ok: false, error: scope.error };
 
-      try {
-        await this.recoverExpiredAndMissingAlarms(nowMs);
-      } catch {
-        // Best-effort alarm recovery on status read; processExpiredRelocks already committed
-      }
-
+      // P8-8: Strictly read-only GET — no SQLite/alarm mutations; report effective relock if deadline passed.
       const rows = this.ctx.storage.sql
         .exec<LockStateRow>(
           'SELECT * FROM locks_state WHERE door_id = ? LIMIT 1',
@@ -924,32 +1790,33 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       if (rows.length === 0) {
         return { ok: false, error: 'door_not_initialized_in_do' };
       }
-      return { ok: true, door: mapDoorStatus(scope.orgId, scope.zoneId, rows[0]) };
+      return {
+        ok: true,
+        door: mapDoorStatus(scope.orgId, scope.zoneId, rows[0], trustedNowMs),
+      };
     });
   }
 
   async listZoneDoorStatuses(
     orgId: string,
     zoneId: string,
-    nowMs = Date.now(),
+    nowMs?: number,
   ): Promise<{ ok: boolean; error?: string; doors: LockLiveStatus[] }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error, doors: [] };
+      const trustedNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, trustedNowMs);
       if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
 
-      try {
-        await this.recoverExpiredAndMissingAlarms(nowMs);
-      } catch {
-        // Best-effort alarm recovery on status read; processExpiredRelocks already committed
-      }
-
+      // P8-8: Strictly read-only GET — no SQLite/alarm mutations; report effective relock if deadline passed.
       const rows = this.ctx.storage.sql
         .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
         .toArray();
       return {
         ok: true,
-        doors: rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
+        doors: rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r, trustedNowMs)),
       };
     });
   }
@@ -970,19 +1837,44 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     relockTtlSec?: number;
     nowMs?: number;
   }): Promise<LockMutationResult> {
-    return this.ctx.blockConcurrencyWhile(async () => {
-      this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
-      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
-      if (!scope.ok) {
-        return {
-          ok: false,
-          lockTransition: 'NONE_FAILED_SAFE',
-          resultingState: 'LOCKED',
-          reasonCode: scope.error,
-          relockAt: null,
-        };
-      }
+    const out:
+      | LockMutationResult
+      | { result: LockMutationResult; broadcasts: Record<string, unknown>[] } =
+      await this.ctx.blockConcurrencyWhile(async () => {
+        this.ensureSchema();
+        const clock = this.resolveTrustedNowMs(input.nowMs);
+        if (!clock.ok) {
+          return {
+            ok: false,
+            lockTransition: 'NONE_FAILED_SAFE',
+            resultingState: 'LOCKED',
+            reasonCode: clock.error,
+            relockAt: null,
+          };
+        }
+        const nowMs = clock.nowMs;
+        const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+        if (!scope.ok) {
+          return {
+            ok: false,
+            lockTransition: 'NONE_FAILED_SAFE',
+            resultingState: 'LOCKED',
+            reasonCode: scope.error,
+            relockAt: null,
+          };
+        }
+        if (
+          input.relockTtlSec !== undefined &&
+          !this.isValidRelockTtlSec(input.relockTtlSec)
+        ) {
+          return {
+            ok: false,
+            lockTransition: 'NONE_FAILED_SAFE',
+            resultingState: 'LOCKED',
+            reasonCode: 'invalid_relock_ttl',
+            relockAt: null,
+          };
+        }
 
       const cleanFingerprint =
         typeof input.requestFingerprint === 'string'
@@ -1000,7 +1892,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       }
 
       // Apply any due relocks before evaluating current lock state
-      this.processExpiredRelocks(nowMs);
+      const relockRes = this.processExpiredRelocks(nowMs);
 
       const priorCmdRows = this.ctx.storage.sql
         .exec<CommandLogRow>(
@@ -1167,7 +2059,13 @@ export class LockCoordinatorDO extends DurableObject<Env> {
 
       // Transition LOCKED -> UNLOCKED: arm relock alarm BEFORE committing UNLOCKED state
       const effectiveTtl = input.relockTtlSec ?? current.relock_ttl_sec;
+      if (!this.isValidRelockTtlSec(effectiveTtl)) {
+        return recordCmdAndReject('NONE_FAILED_SAFE', 'invalid_relock_ttl');
+      }
       const relockAtMs = nowMs + effectiveTtl * 1000;
+      if (!Number.isFinite(relockAtMs) || relockAtMs <= nowMs) {
+        return recordCmdAndReject('NONE_FAILED_SAFE', 'invalid_relock_ttl');
+      }
       const existingMin = this.getNextRelockDeadlineMs();
       const targetAlarmMs =
         existingMin !== null ? Math.min(existingMin, relockAtMs) : relockAtMs;
@@ -1243,23 +2141,34 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         .toArray()[0];
       const updatedDoor = mapDoorStatus(scope.orgId, scope.zoneId, updatedRow);
 
-      this.broadcastTelemetry({
-        type: 'lock_state_changed',
-        event: 'DOOR_UNLOCKED',
-        door: updatedDoor,
-        relockAt: relockAtMs,
-        timestamp: nowMs,
-      });
-
       return {
-        ok: true,
-        lockTransition: 'LOCKED_TO_UNLOCKED',
-        resultingState: 'UNLOCKED',
-        reasonCode: 'authorized_unlock',
-        relockAt: relockAtMs,
-        door: updatedDoor,
+        result: {
+          ok: true,
+          lockTransition: 'LOCKED_TO_UNLOCKED',
+          resultingState: 'UNLOCKED',
+          reasonCode: 'authorized_unlock',
+          relockAt: relockAtMs,
+          door: updatedDoor,
+        } as LockMutationResult,
+        broadcasts: [
+          ...relockRes.broadcasts,
+          {
+            type: 'lock_state_changed',
+            event: 'DOOR_UNLOCKED',
+            door: updatedDoor,
+            relockAt: relockAtMs,
+            timestamp: nowMs,
+          } as Record<string, unknown>,
+        ],
       };
     });
+    if ('result' in out) {
+      for (const b of out.broadcasts) {
+        await this.broadcastTelemetry(b);
+      }
+      return out.result;
+    }
+    return out;
   }
 
   /**
@@ -1290,7 +2199,9 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false, fenced: false, error: clock.error };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) {
         return { ok: false, fenced: false, error: scope.error };
@@ -1459,7 +2370,9 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }): Promise<{ ok: boolean }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false };
 
@@ -1489,7 +2402,9 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }): Promise<LockCommandLookupResult> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { found: false, error: clock.error };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) {
         return { found: false, error: scope.error };
@@ -1564,9 +2479,16 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     intentId?: string;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; door?: LockLiveStatus }> {
-    return this.ctx.blockConcurrencyWhile(async () => {
+    const out: {
+      ok: boolean;
+      error?: string;
+      door?: LockLiveStatus;
+      _broadcast?: Record<string, unknown>;
+    } = await this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error };
 
@@ -1706,7 +2628,7 @@ export class LockCoordinatorDO extends DurableObject<Env> {
       }
 
       try {
-        await this.rescheduleNextRelockAlarm();
+        await this.rescheduleNextRelockAlarm(nowMs);
       } catch {
         // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
       }
@@ -1718,14 +2640,21 @@ export class LockCoordinatorDO extends DurableObject<Env> {
         )
         .toArray()[0];
       const mapped = mapDoorStatus(scope.orgId, scope.zoneId, updated);
-      this.broadcastTelemetry({
-        type: 'lock_state_changed',
-        event: 'DOOR_MANUAL_LOCK',
+      return {
+        ok: true,
         door: mapped,
-        timestamp: nowMs,
-      });
-      return { ok: true, door: mapped };
+        _broadcast: {
+          type: 'lock_state_changed',
+          event: 'DOOR_MANUAL_LOCK',
+          door: mapped,
+          timestamp: nowMs,
+        } as Record<string, unknown>,
+      };
     });
+    if (out._broadcast) {
+      await this.broadcastTelemetry(out._broadcast);
+    }
+    return { ok: out.ok, error: out.error, door: out.door };
   }
 
   async activateZoneLockdown(input: {
@@ -1734,11 +2663,14 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     actorAdminId: string;
     reason: string;
     intentId?: string;
+    d1RevocationGen?: number;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; doors: LockLiveStatus[] }> {
     return this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
+      const clock = this.resolveTrustedNowMs(input.nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error, doors: [] };
+      const nowMs = clock.nowMs;
       const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
       if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
 
@@ -1816,26 +2748,24 @@ export class LockCoordinatorDO extends DurableObject<Env> {
             affectedDoorsCount: doors.length,
             nowMs,
           });
+
+          this.bumpTelemetryGeneration(
+            'zone_lockdown',
+            nowMs,
+            input.d1RevocationGen,
+            input.d1RevocationGen !== undefined ? 0 : undefined,
+          );
         });
       } catch {
         return { ok: false, error: 'do_transaction_failed', doors: [] };
       }
 
       try {
-        await this.rescheduleNextRelockAlarm();
+        await this.rescheduleNextRelockAlarm(nowMs);
       } catch {
         // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
       }
 
-      this.broadcastTelemetry({
-        type: 'zone_lockdown',
-        event: 'ZONE_LOCKDOWN_ACTIVATED',
-        orgId: scope.orgId,
-        zoneId: scope.zoneId,
-        reason: input.reason,
-        doors,
-        timestamp: nowMs,
-      });
       this.closeAllTelemetry(4003, 'zone_lockdown');
 
       return { ok: true, doors };
@@ -1850,134 +2780,176 @@ export class LockCoordinatorDO extends DurableObject<Env> {
     intentId?: string;
     nowMs?: number;
   }): Promise<{ ok: boolean; error?: string; doors: LockLiveStatus[] }> {
-    return this.ctx.blockConcurrencyWhile(async () => {
-      this.ensureSchema();
-      const nowMs = input.nowMs ?? Date.now();
-      const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
-      if (!scope.ok) return { ok: false, error: scope.error, doors: [] };
+      const out = await this.ctx.blockConcurrencyWhile(async () => {
+        this.ensureSchema();
+        const clock = this.resolveTrustedNowMs(input.nowMs);
+        if (!clock.ok) return { ok: false, error: clock.error, doors: [] as LockLiveStatus[] };
+        const nowMs = clock.nowMs;
+        const scope = this.verifyBoundScope(input.orgId, input.zoneId, nowMs);
+        if (!scope.ok) return { ok: false, error: scope.error, doors: [] as LockLiveStatus[] };
 
-      const opFingerprint = 'zone_release';
-      const existingIntent = this.lookupAndValidateAdminIntent({
-        intentId: input.intentId,
-        orgId: scope.orgId,
-        zoneId: scope.zoneId,
-        doorId: null,
-        actorAdminId: input.actorAdminId,
-        actionType: 'ZONE_LOCKDOWN_RELEASED',
-        opFingerprint,
-      });
-      if (existingIntent.conflict) {
-        return { ok: false, error: 'intent_id_conflict', doors: [] };
-      }
-      if (existingIntent.status === 'CANCELLED') {
-        return { ok: false, error: 'intent_cancelled', doors: [] };
-      }
-      if (existingIntent.status === 'REJECTED') {
-        return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected', doors: [] };
-      }
-      if (existingIntent.status === 'COMMITTED') {
-        const curRows = this.ctx.storage.sql
-          .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
-          .toArray();
-        return {
-          ok: true,
-          doors: curRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
-        };
-      }
-
-      let doors: LockLiveStatus[] = [];
-      try {
-        this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec(
-            `UPDATE locks_state
-             SET lock_state = CASE WHEN offline_mode = 1 THEN 'OFFLINE' ELSE 'LOCKED' END,
-                 lockdown_reason = NULL,
-                 version = version + 1,
-                 updated_at = ?
-             WHERE lock_state = 'LOCKDOWN'`,
-            nowMs,
-          );
-
-          this.appendRingEvent({
-            doorId: null,
-            eventType: 'ZONE_LOCKDOWN_RELEASED',
-            prevState: 'LOCKDOWN',
-            nextState: 'LOCKED',
-            actorId: input.actorAdminId,
-            decisionId: null,
-            reasonCode: input.reason,
-            occurredAt: nowMs,
-          });
-
-          const rows = this.ctx.storage.sql
+        const opFingerprint = 'zone_release';
+        const existingIntent = this.lookupAndValidateAdminIntent({
+          intentId: input.intentId,
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          doorId: null,
+          actorAdminId: input.actorAdminId,
+          actionType: 'ZONE_LOCKDOWN_RELEASED',
+          opFingerprint,
+        });
+        if (existingIntent.conflict) {
+          return { ok: false, error: 'intent_id_conflict', doors: [] as LockLiveStatus[] };
+        }
+        if (existingIntent.status === 'CANCELLED') {
+          return { ok: false, error: 'intent_cancelled', doors: [] as LockLiveStatus[] };
+        }
+        if (existingIntent.status === 'REJECTED') {
+          return { ok: false, error: existingIntent.errorCode ?? 'intent_rejected', doors: [] as LockLiveStatus[] };
+        }
+        if (existingIntent.status === 'COMMITTED') {
+          const curRows = this.ctx.storage.sql
             .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
             .toArray();
-          doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+          return {
+            ok: true,
+            doors: curRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
+          };
+        }
 
-          this.recordAdminIntentOutcome({
-            intentId: input.intentId,
+        let doors: LockLiveStatus[] = [];
+        try {
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              `UPDATE locks_state
+               SET lock_state = CASE WHEN offline_mode = 1 THEN 'OFFLINE' ELSE 'LOCKED' END,
+                   lockdown_reason = NULL,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE lock_state = 'LOCKDOWN'`,
+              nowMs,
+            );
+
+            this.appendRingEvent({
+              doorId: null,
+              eventType: 'ZONE_LOCKDOWN_RELEASED',
+              prevState: 'LOCKDOWN',
+              nextState: 'LOCKED',
+              actorId: input.actorAdminId,
+              decisionId: null,
+              reasonCode: input.reason,
+              occurredAt: nowMs,
+            });
+
+            const rows = this.ctx.storage.sql
+              .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+              .toArray();
+            doors = rows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r));
+
+            this.recordAdminIntentOutcome({
+              intentId: input.intentId,
+              orgId: scope.orgId,
+              zoneId: scope.zoneId,
+              doorId: null,
+              actorAdminId: input.actorAdminId,
+              actionType: 'ZONE_LOCKDOWN_RELEASED',
+              opFingerprint,
+              status: 'COMMITTED',
+              affectedDoorsCount: doors.length,
+              nowMs,
+            });
+          });
+        } catch {
+          return { ok: false, error: 'do_transaction_failed', doors: [] as LockLiveStatus[] };
+        }
+
+        try {
+          await this.rescheduleNextRelockAlarm(nowMs);
+        } catch {
+          // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
+        }
+
+        return {
+          ok: true,
+          doors,
+          _broadcast: {
+            type: 'zone_lockdown_released',
+            event: 'ZONE_LOCKDOWN_RELEASED',
             orgId: scope.orgId,
             zoneId: scope.zoneId,
-            doorId: null,
-            actorAdminId: input.actorAdminId,
-            actionType: 'ZONE_LOCKDOWN_RELEASED',
-            opFingerprint,
-            status: 'COMMITTED',
-            affectedDoorsCount: doors.length,
-            nowMs,
-          });
-        });
-      } catch {
-        return { ok: false, error: 'do_transaction_failed', doors: [] };
-      }
-
-      try {
-        await this.rescheduleNextRelockAlarm();
-      } catch {
-        // Alarm scheduling is best-effort post-commit; committed state & intent are durable.
-      }
-
-      this.broadcastTelemetry({
-        type: 'zone_lockdown_released',
-        event: 'ZONE_LOCKDOWN_RELEASED',
-        orgId: scope.orgId,
-        zoneId: scope.zoneId,
-        reason: input.reason,
-        doors,
-        timestamp: nowMs,
+            reason: input.reason,
+            doors,
+            timestamp: nowMs,
+          } as Record<string, unknown>,
+        };
       });
-
-      return { ok: true, doors };
-    });
+      if (out._broadcast) {
+        await this.broadcastTelemetry(out._broadcast);
+      }
+      return { ok: out.ok, error: out.error, doors: out.doors };
   }
 
   async closeTelemetryConnections(
     orgId: string,
     zoneId: string,
     reason: string,
-    nowMs = Date.now(),
-  ): Promise<{ ok: boolean; error?: string; closedCount: number }> {
-    this.ensureSchema();
-    const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
-    if (!scope.ok) return { ok: false, error: scope.error, closedCount: 0 };
+    nowMs?: number,
+    actorAdminId?: string,
+    d1RevocationGen?: number,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    closedCount: number;
+    telemetryGeneration?: number;
+  }> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const clock = this.resolveTrustedNowMs(nowMs);
+      if (!clock.ok) return { ok: false, error: clock.error, closedCount: 0 };
+      const trustedNowMs = clock.nowMs;
+      const scope = this.verifyBoundScope(orgId, zoneId, trustedNowMs);
+      if (!scope.ok) return { ok: false, error: scope.error, closedCount: 0 };
 
-    const count = this.ctx.getWebSockets().length;
-    this.closeAllTelemetry(4003, reason);
-    return { ok: true, closedCount: count };
+      let telemetryGeneration = 1;
+      this.ctx.storage.transactionSync(() => {
+        telemetryGeneration = this.bumpTelemetryGeneration(
+          reason,
+          trustedNowMs,
+          d1RevocationGen,
+          0,
+        );
+        this.appendRingEvent({
+          doorId: null,
+          eventType: 'TELEMETRY_REVOKED',
+          prevState: null,
+          nextState: 'LOCKED',
+          actorId: actorAdminId ?? null,
+          decisionId: null,
+          reasonCode: reason,
+          occurredAt: trustedNowMs,
+        });
+      });
+
+      const count = this.ctx.getWebSockets().length;
+      this.closeAllTelemetry(4003, reason);
+      return { ok: true, closedCount: count, telemetryGeneration };
+    });
   }
 
   async getRecentEvents(
     orgId: string,
     zoneId: string,
     limit = 50,
-    nowMs = Date.now(),
+    nowMs?: number,
   ): Promise<{
     ok: boolean;
     error?: string;
     events: Record<string, SqlStorageValue>[];
   }> {
     this.ensureSchema();
-    const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
+    const clock = this.resolveTrustedNowMs(nowMs);
+    if (!clock.ok) return { ok: false, error: clock.error, events: [] };
+    const scope = this.verifyBoundScope(orgId, zoneId, clock.nowMs);
     if (!scope.ok) return { ok: false, error: scope.error, events: [] };
 
     const safeLimit = Math.min(Math.max(limit, 1), 200);
@@ -1991,14 +2963,16 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    await this.ctx.blockConcurrencyWhile(async () => {
+    const broadcasts = await this.ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
-      const nowMs = Date.now();
-      this.ctx.storage.transactionSync(() => {
-        this.processExpiredRelocks(nowMs);
-      });
-      await this.rescheduleNextRelockAlarm(nowMs);
+      const res = await this.recoverExpiredAndMissingAlarms(
+        this.getAuthoritativeNowMs(),
+      );
+      return res.broadcasts;
     });
+    for (const payload of broadcasts) {
+      await this.broadcastTelemetry(payload);
+    }
   }
 
   override async webSocketMessage(
@@ -2046,54 +3020,143 @@ export class LockCoordinatorDO extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    this.ensureSchema();
-    const upgradeHeader = request.headers.get('Upgrade')?.toLowerCase();
-    if (upgradeHeader !== 'websocket') {
-      return Response.json(await this.ping());
-    }
+    return this.ctx.blockConcurrencyWhile(async () => {
+      this.ensureSchema();
+      const upgradeHeader = request.headers.get('Upgrade')?.toLowerCase();
+      if (upgradeHeader !== 'websocket') {
+        return Response.json(await this.ping());
+      }
 
-    const orgId = request.headers.get('X-Aegis-Org-Id')?.trim() ?? '';
-    const zoneId = request.headers.get('X-Aegis-Zone-Id')?.trim() ?? '';
-    const adminId = request.headers.get('X-Aegis-Admin-Id')?.trim() ?? '';
-    const ticketId = request.headers.get('X-Aegis-Ticket-Id')?.trim() ?? '';
-    const expiresAtSec = Number(request.headers.get('X-Aegis-Expires-At') ?? '0');
+      const orgId = request.headers.get('X-Aegis-Org-Id')?.trim() ?? '';
+      const zoneId = request.headers.get('X-Aegis-Zone-Id')?.trim() ?? '';
+      const adminId = request.headers.get('X-Aegis-Admin-Id')?.trim() ?? '';
+      const ticketId = request.headers.get('X-Aegis-Ticket-Id')?.trim() ?? '';
+      const expiresAtSec = Number(request.headers.get('X-Aegis-Expires-At') ?? '0');
+      const expectedGenRaw = request.headers.get('X-Aegis-Expected-Generation');
+      const expectedGeneration =
+        expectedGenRaw !== null ? Number(expectedGenRaw) : null;
+      const ticketRevGenRaw = request.headers.get('X-Aegis-Ticket-Revocation-Gen');
+      const ticketRevocationGen =
+        ticketRevGenRaw !== null ? Number(ticketRevGenRaw) : null;
 
-    const nowMs = Date.now();
-    const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
-    if (!scope.ok || !adminId || !ticketId || !Number.isFinite(expiresAtSec)) {
-      return Response.json(
-        { error: 'Forbidden WebSocket telemetry context', code: 'forbidden' },
-        { status: 403 },
+      // P8-7: Enforce ticket expiry inside the DO using its own trusted clock
+      const nowMs = this.getAuthoritativeNowMs();
+      const nowSec = Math.floor(nowMs / 1000);
+      const scope = this.verifyBoundScope(orgId, zoneId, nowMs);
+      if (
+        !scope.ok ||
+        !adminId ||
+        !ticketId ||
+        !Number.isFinite(expiresAtSec) ||
+        expiresAtSec <= 0
+      ) {
+        return Response.json(
+          { error: 'Forbidden WebSocket telemetry context', code: 'forbidden' },
+          { status: 403 },
+        );
+      }
+
+      if (nowSec > expiresAtSec) {
+        return Response.json(
+          { error: 'WebSocket telemetry ticket has expired', code: 'ws_ticket_expired' },
+          { status: 401 },
+        );
+      }
+
+      // P8-7 / E2.3: Reconcile authoritative D1 revocation state and acquire bounded telemetry lease
+      const auth = await this.reconcileAuthoritativeRevocation(
+        scope.orgId,
+        scope.zoneId,
+        nowMs,
+        { renewLease: true },
       );
-    }
+      if (!auth.ok) {
+        return Response.json(
+          { error: 'Telemetry authorization unavailable', code: 'authorization_unavailable' },
+          { status: 503 },
+        );
+      }
+      if (auth.reconciled) {
+        this.closeStaleTelemetrySockets(
+          auth.d1RevocationGen,
+          auth.doGeneration,
+        );
+      }
 
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      // Reject upgrades during lockdown (DO state or D1 status)
+      const lockdownRow = this.ctx.storage.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM locks_state WHERE lock_state = 'LOCKDOWN' LIMIT 1",
+        )
+        .toArray()[0];
+      if (lockdownRow || auth.zoneStatus !== 'normal') {
+        this.updateDoTelemetryLease(0);
+        return Response.json(
+          { error: 'Telemetry unavailable during zone lockdown', code: 'zone_unavailable' },
+          { status: 403 },
+        );
+      }
 
-    const attachment: WsTelemetryAttachment = {
-      orgId: scope.orgId,
-      zoneId: scope.zoneId,
-      adminId,
-      ticketId,
-      expiresAtSec,
-    };
-    this.ctx.acceptWebSocket(server, [`zone:${scope.zoneId}`, `admin:${adminId}`]);
-    server.serializeAttachment(attachment);
+      if (!Number.isFinite(auth.leaseUntilMs) || auth.leaseUntilMs <= nowMs) {
+        this.updateDoTelemetryLease(0);
+        return Response.json(
+          { error: 'Telemetry authorization lease unavailable', code: 'telemetry_lease_unavailable' },
+          { status: 503 },
+        );
+      }
 
-    const doorRows = this.ctx.storage.sql
-      .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
-      .toArray();
-    server.send(
-      JSON.stringify({
-        type: 'telemetry_snapshot',
+      if (
+        ticketRevocationGen !== null &&
+        (!Number.isFinite(ticketRevocationGen) ||
+          ticketRevocationGen < auth.d1RevocationGen)
+      ) {
+        return Response.json(
+          { error: 'WebSocket telemetry ticket has been revoked', code: 'ws_ticket_revoked' },
+          { status: 403 },
+        );
+      }
+
+      if (
+        expectedGeneration !== null &&
+        (!Number.isFinite(expectedGeneration) ||
+          auth.doGeneration !== expectedGeneration)
+      ) {
+        return Response.json(
+          { error: 'WebSocket telemetry ticket has been revoked', code: 'ws_ticket_revoked' },
+          { status: 403 },
+        );
+      }
+
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+
+      const attachment: WsTelemetryAttachment = {
         orgId: scope.orgId,
         zoneId: scope.zoneId,
-        readOnly: true,
-        locks: doorRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r)),
-        timestamp: nowMs,
-      }),
-    );
+        adminId,
+        ticketId,
+        expiresAtSec,
+        d1RevocationGen: auth.d1RevocationGen,
+        doGeneration: auth.doGeneration,
+      };
+      this.ctx.acceptWebSocket(server, [`zone:${scope.zoneId}`, `admin:${adminId}`]);
+      server.serializeAttachment(attachment);
 
-    return new Response(null, { status: 101, webSocket: client });
+      const doorRows = this.ctx.storage.sql
+        .exec<LockStateRow>('SELECT * FROM locks_state ORDER BY name ASC')
+        .toArray();
+      server.send(
+        JSON.stringify({
+          type: 'telemetry_snapshot',
+          orgId: scope.orgId,
+          zoneId: scope.zoneId,
+          readOnly: true,
+          locks: doorRows.map((r) => mapDoorStatus(scope.orgId, scope.zoneId, r, nowMs)),
+          timestamp: nowMs,
+        }),
+      );
+
+      return new Response(null, { status: 101, webSocket: client });
+    });
   }
 }

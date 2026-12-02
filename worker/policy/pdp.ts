@@ -8,6 +8,7 @@ import type { PostureCheckType } from '../../shared/types/posture';
 import type { EmployeeStatus, ZoneStatus } from '../../shared/types/rbac';
 import { inspectDevicePosture } from '../posture/engine';
 import { assessAccessRisk } from '../risk/engine';
+import { getRiskWindowStub } from '../do/keys';
 import type { Env } from '../env';
 import {
   revalidatePersistedPolicyRow,
@@ -686,10 +687,12 @@ export async function evaluateZeroTrustPolicy(
 
     // Finalize atomic risk attempt with its ALLOW/DENY outcome
     try {
-      const riskDoId = env.RISK_WINDOW.idFromName(
-        `risk:${input.orgId}:${input.employeeId}`,
+      const riskStub = getRiskWindowStub(
+        env,
+        'risk',
+        input.orgId,
+        input.employeeId,
       );
-      const riskStub = env.RISK_WINDOW.get(riskDoId);
       await riskStub.finalizeRiskEvent({
         eventId: decisionId,
         orgId: input.orgId,

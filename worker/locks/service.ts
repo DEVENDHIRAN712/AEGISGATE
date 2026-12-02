@@ -12,6 +12,11 @@ import type {
 } from '../../shared/types/locks';
 import type { ZoneStatus } from '../../shared/types/rbac';
 import { AuthError } from '../auth/jwt';
+import {
+  encodeDoKey,
+  getRiskWindowStub,
+  validateDoIdentifier,
+} from '../do/keys';
 import type { Env } from '../env';
 import { sha256Hex } from '../devices/crypto';
 import { verifySignedDeviceRequest } from '../devices/requestAuth';
@@ -69,8 +74,10 @@ interface LockAdminActionDbRow {
   created_at: number;
 }
 
+export { validateDoIdentifier };
+
 export function getLockCoordinatorKey(orgId: string, zoneId: string): string {
-  return `lock:${orgId}:${zoneId}`;
+  return encodeDoKey('lock', orgId, zoneId);
 }
 
 export function getLockCoordinatorStub(env: Env, orgId: string, zoneId: string) {
@@ -231,6 +238,15 @@ export async function createAdminActionIntent(
   return intentId;
 }
 
+export class CoordinatorRejectionError extends HttpError {
+  constructor(status: number, code: string, message: string) {
+    super(status, code, message);
+    this.name = 'CoordinatorRejectionError';
+  }
+}
+
+const AMBIGUOUS_ADMIN_RPC_PREFIX = 'ambiguous_do_rpc:';
+
 export async function markAdminActionIntentCommitted(
   db: D1Database,
   params: {
@@ -239,6 +255,7 @@ export async function markAdminActionIntentCommitted(
     affectedDoorsCount: number;
     nowSec: number;
     lastError?: string | null;
+    payloadJson?: string | null;
   },
 ): Promise<void> {
   await db
@@ -246,13 +263,47 @@ export async function markAdminActionIntentCommitted(
       `UPDATE lock_admin_action_intents
        SET status = 'DO_COMMITTED',
            affected_doors_count = ?,
+           payload_json = COALESCE(?, payload_json),
            last_error = ?,
            updated_at = ?
        WHERE org_id = ? AND id = ? AND status IN ('PENDING', 'DO_COMMITTED')`,
     )
     .bind(
       params.affectedDoorsCount,
+      params.payloadJson ?? null,
       params.lastError ? params.lastError.slice(0, 256) : null,
+      params.nowSec,
+      params.orgId,
+      params.intentId,
+    )
+    .run();
+}
+
+export async function markAdminActionIntentAmbiguousPending(
+  db: D1Database,
+  params: {
+    orgId: string;
+    intentId: string;
+    nowSec: number;
+    lastError?: string | null;
+    payloadJson?: string | null;
+  },
+): Promise<void> {
+  const marker = `${AMBIGUOUS_ADMIN_RPC_PREFIX}${params.lastError ?? 'rpc_timeout'}`.slice(
+    0,
+    256,
+  );
+  await db
+    .prepare(
+      `UPDATE lock_admin_action_intents
+       SET payload_json = COALESCE(?, payload_json),
+           last_error = ?,
+           updated_at = ?
+       WHERE org_id = ? AND id = ? AND status = 'PENDING'`,
+    )
+    .bind(
+      params.payloadJson ?? null,
+      marker,
       params.nowSec,
       params.orgId,
       params.intentId,
@@ -284,6 +335,48 @@ export async function markAdminActionIntentFailed(
       params.intentId,
     )
     .run();
+}
+
+export async function handleAdminCoordinatorError(
+  db: D1Database,
+  params: {
+    err: unknown;
+    orgId: string;
+    intentId: string;
+    nowSec: number;
+    ambiguousMessage: string;
+    payloadJson?: string | null;
+    onDeterministicRejection?: () => Promise<void>;
+  },
+): Promise<never> {
+  if (params.err instanceof CoordinatorRejectionError) {
+    try {
+      await params.onDeterministicRejection?.();
+      await markAdminActionIntentFailed(db, {
+        orgId: params.orgId,
+        intentId: params.intentId,
+        nowSec: params.nowSec,
+        lastError: params.err.code,
+      });
+    } catch {
+      // Preserve primary error
+    }
+    throw params.err;
+  }
+
+  try {
+    await markAdminActionIntentAmbiguousPending(db, {
+      orgId: params.orgId,
+      intentId: params.intentId,
+      nowSec: params.nowSec,
+      lastError:
+        params.err instanceof Error ? params.err.message : 'do_rpc_exception',
+      payloadJson: params.payloadJson,
+    });
+  } catch {
+    // Keep PENDING intact even if error annotation fails
+  }
+  throw new HttpError(503, 'admin_action_ambiguous', params.ambiguousMessage);
 }
 
 export async function finalizeAdminActionWithAudit(
@@ -377,24 +470,70 @@ function buildIntentFinalizationExtraStatements(
   intent: AdminActionIntentDbRow,
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = [];
+  const activeIntentGuardSql = `EXISTS (
+    SELECT 1 FROM lock_admin_action_intents
+    WHERE id = ? AND org_id = ? AND status IN ('PENDING', 'DO_COMMITTED')
+  )`;
+
   if (intent.action_type === 'ZONE_LOCKDOWN_RELEASED') {
     statements.push(
       db
         .prepare(
           `UPDATE zones SET status = 'normal'
-           WHERE id = ? AND org_id = ? AND status = 'lockdown'`,
+           WHERE id = ? AND org_id = ? AND status = 'lockdown'
+             AND ${activeIntentGuardSql}`,
         )
-        .bind(intent.zone_id, intent.org_id),
+        .bind(intent.zone_id, intent.org_id, intent.id, intent.org_id),
     );
+  } else if (
+    intent.action_type === 'ZONE_LOCKDOWN_ACTIVATED' &&
+    intent.payload_json
+  ) {
+    try {
+      const payload = JSON.parse(intent.payload_json) as {
+        d1RevocationGen?: number | null;
+      };
+      if (
+        typeof payload.d1RevocationGen === 'number' &&
+        Number.isFinite(payload.d1RevocationGen)
+      ) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE zones
+               SET telemetry_revocation_pending = 0,
+                   telemetry_lease_until_ms = 0
+               WHERE id = ? AND org_id = ? AND telemetry_revocation_gen <= ?
+                 AND ${activeIntentGuardSql}`,
+            )
+            .bind(
+              intent.zone_id,
+              intent.org_id,
+              payload.d1RevocationGen,
+              intent.id,
+              intent.org_id,
+            ),
+        );
+      }
+    } catch {
+      // Malformed payload_json falls through safely
+    }
   } else if (intent.action_type === 'DOOR_REGISTERED' && intent.door_id) {
     statements.push(
       db
         .prepare(
           `UPDATE smart_locks
            SET status = 'active', sync_status = 'SYNCED', updated_at = ?
-           WHERE id = ? AND org_id = ?`,
+           WHERE id = ? AND org_id = ?
+             AND ${activeIntentGuardSql}`,
         )
-        .bind(intent.created_at, intent.door_id, intent.org_id),
+        .bind(
+          intent.created_at,
+          intent.door_id,
+          intent.org_id,
+          intent.id,
+          intent.org_id,
+        ),
     );
   } else if (
     intent.action_type === 'DOOR_UPDATED' &&
@@ -415,7 +554,8 @@ function buildIntentFinalizationExtraStatements(
           `UPDATE smart_locks
            SET name = ?, description = ?, relock_ttl_sec = ?, offline_mode = ?,
                sync_status = 'SYNCED', updated_by = ?, updated_at = ?
-           WHERE id = ? AND org_id = ?`,
+           WHERE id = ? AND org_id = ?
+             AND ${activeIntentGuardSql}`,
         )
         .bind(
           payload.name,
@@ -425,6 +565,8 @@ function buildIntentFinalizationExtraStatements(
           payload.updatedBy,
           payload.updatedAt,
           intent.door_id,
+          intent.org_id,
+          intent.id,
           intent.org_id,
         ),
     );
@@ -442,12 +584,57 @@ function buildIntentFinalizationExtraStatements(
         .prepare(
           `UPDATE smart_locks
            SET status = 'inactive', sync_status = 'SYNCED', updated_by = ?, updated_at = ?
-           WHERE id = ? AND org_id = ?`,
+           WHERE id = ? AND org_id = ?
+             AND ${activeIntentGuardSql}`,
         )
-        .bind(payload.updatedBy, payload.updatedAt, intent.door_id, intent.org_id),
+        .bind(
+          payload.updatedBy,
+          payload.updatedAt,
+          intent.door_id,
+          intent.org_id,
+          intent.id,
+          intent.org_id,
+        ),
     );
   }
   return statements;
+}
+
+function doesReconciledOpFingerprintMatch(
+  intent: AdminActionIntentDbRow,
+  actualOpFingerprint: string | null | undefined,
+): boolean {
+  if (actualOpFingerprint == null) return true;
+  if (intent.action_type === 'DOOR_MANUAL_LOCK') {
+    return actualOpFingerprint === `${intent.door_id}|manual_relock`;
+  }
+  if (intent.action_type === 'ZONE_LOCKDOWN_ACTIVATED') {
+    return actualOpFingerprint === 'zone_lockdown';
+  }
+  if (intent.action_type === 'ZONE_LOCKDOWN_RELEASED') {
+    return actualOpFingerprint === 'zone_release';
+  }
+  if (intent.action_type === 'DOOR_UPDATED' && intent.payload_json) {
+    try {
+      const p = JSON.parse(intent.payload_json) as {
+        name: string;
+        relockTtlSec: number;
+        offlineMode: boolean;
+      };
+      const ttlOffline = `${p.relockTtlSec}|${p.offlineMode ? 1 : 0}`;
+      return (
+        actualOpFingerprint.startsWith(`${p.name}|`) &&
+        (actualOpFingerprint.endsWith(`|${ttlOffline}|0`) ||
+          actualOpFingerprint.endsWith(`|${ttlOffline}|1`))
+      );
+    } catch {
+      return false;
+    }
+  }
+  if (intent.action_type === 'DOOR_DEACTIVATED') {
+    return actualOpFingerprint.includes('|inactive|');
+  }
+  return true;
 }
 
 export async function reconcilePendingAdminActionAudits(
@@ -492,8 +679,14 @@ export async function reconcilePendingAdminActionAudits(
       continue;
     }
 
-    // PENDING intent: skip fresh in-flight intents unless explicitly requested
-    if (!options.includeFreshPending && nowSec - intent.updated_at < 10) {
+    // PENDING intent: skip fresh in-flight intents unless already marked ambiguous RPC or explicitly requested
+    const isAmbiguousRpc =
+      intent.last_error?.startsWith(AMBIGUOUS_ADMIN_RPC_PREFIX) === true;
+    if (
+      !options.includeFreshPending &&
+      !isAmbiguousRpc &&
+      nowSec - intent.updated_at < 10
+    ) {
       continue;
     }
 
@@ -515,7 +708,8 @@ export async function reconcilePendingAdminActionAudits(
         const metadataMatches =
           outcomeRes.actionType === intent.action_type &&
           outcomeRes.actorAdminId === intent.actor_admin_id &&
-          (intent.door_id === null || outcomeRes.doorId === intent.door_id);
+          (intent.door_id === null || outcomeRes.doorId === intent.door_id) &&
+          doesReconciledOpFingerprintMatch(intent, outcomeRes.opFingerprint);
 
         if (!metadataMatches) {
           await markAdminActionIntentFailed(env.DB, {
@@ -772,13 +966,22 @@ export async function syncDoorToCoordinator(
     nowMs,
   });
   if (!res.ok || !res.door) {
-    throw new HttpError(
-      res.error === 'intent_cancelled' || res.error === 'intent_id_conflict' ? 409 : 500,
+    throw new CoordinatorRejectionError(
+      res.error === 'intent_cancelled' || res.error === 'intent_id_conflict'
+        ? 409
+        : res.error === 'invalid_relock_ttl' ||
+            res.error === 'invalid_clock_timestamp' ||
+            res.error === 'do_identity_missing'
+          ? 400
+          : 500,
       res.error === 'intent_cancelled'
         ? 'intent_cancelled'
         : res.error === 'intent_id_conflict'
           ? 'intent_id_conflict'
-          : 'lock_coordinator_error',
+          : res.error === 'invalid_relock_ttl' ||
+              res.error === 'invalid_clock_timestamp'
+            ? res.error
+            : 'lock_coordinator_error',
       `Failed to synchronize door with LockCoordinatorDO (${res.error ?? 'unknown'})`,
     );
   }
@@ -2210,10 +2413,12 @@ export async function executeZeroTrustDoorAccess(params: {
         // in RiskWindowDO to prevent D1 security_events write flooding.
         const rlActorId = params.actorAdminId || 'anonymous';
         try {
-          const rlId = params.env.RISK_WINDOW.idFromName(
-            `ratelimit:${params.orgId}:${rlActorId}`,
+          const rlStub = getRiskWindowStub(
+            params.env,
+            'ratelimit',
+            params.orgId,
+            rlActorId,
           );
-          const rlStub = params.env.RISK_WINDOW.get(rlId);
           const rlRes = await rlStub.recordPreProofDenialRateLimit({
             orgId: params.orgId,
             actorId: rlActorId,

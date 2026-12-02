@@ -105,7 +105,7 @@ function resolveCorsHeaders(
     'Access-Control-Allow-Origin': allowedOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, Authorization, Cf-Access-Jwt-Assertion, X-Org-Id, X-Device-Id, X-Device-Timestamp, X-Device-Nonce, X-Device-Signature',
+      'Content-Type, Authorization, Cf-Access-Jwt-Assertion, X-Org-Id, X-Device-Id, X-Device-Timestamp, X-Device-Nonce, X-Device-Signature, X-Device-Signature-Version, X-Device-Access-Jwt',
     Vary: 'Origin',
   };
 }
@@ -114,6 +114,9 @@ function withHeaders(
   response: Response,
   extraHeaders: Record<string, string>,
 ): Response {
+  if (response.status === 101) {
+    return response;
+  }
   const headers = new Headers(response.headers);
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(key, value);
@@ -576,9 +579,15 @@ export async function handleWorkerFetch(
 
   if (url.pathname === '/ws/locks' && request.method === 'GET') {
     try {
-      return await handleWsLockTelemetryUpgrade(request, url, env, authOptions);
+      const response = await handleWsLockTelemetryUpgrade(
+        request,
+        url,
+        env,
+        authOptions,
+      );
+      return withHeaders(response, {});
     } catch (err) {
-      return handleRouteError(err);
+      return withHeaders(handleRouteError(err), {});
     }
   }
 

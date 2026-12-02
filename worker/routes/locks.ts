@@ -4,12 +4,14 @@ import type { AuthMiddlewareOptions } from '../auth/middleware';
 import type { Env } from '../env';
 import {
   buildInsertAdminActionIntentStmt,
+  CoordinatorRejectionError,
   createAdminActionIntent,
   executeZeroTrustDoorAccess,
   fetchDoorWithLiveStatus,
   finalizeAdminActionWithAudit,
   getLockCoordinatorKey,
   getLockCoordinatorStub,
+  handleAdminCoordinatorError,
   mapLockAdminActionRow,
   mapLockHistoryRow,
   mapSmartLockRow,
@@ -25,6 +27,23 @@ import {
   parseJsonBody,
   requireNonEmptyString,
 } from '../utils/http';
+
+function parseRelockTtlSec(raw: unknown, fallback: number): number {
+  const value = raw === undefined ? fallback : raw;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > 300
+  ) {
+    throw new HttpError(
+      400,
+      'validation_error',
+      'relockTtlSec must be an integer between 1 and 300 seconds',
+    );
+  }
+  return value;
+}
 
 export async function handleListLocks(
   request: Request,
@@ -94,20 +113,7 @@ export async function handleRegisterLock(
   const name = requireNonEmptyString(body, 'name', 100);
   const description = optionalString(body, 'description', 240) ?? '';
 
-  const relockTtlSec =
-    body.relockTtlSec === undefined ? 10 : body.relockTtlSec;
-  if (
-    typeof relockTtlSec !== 'number' ||
-    !Number.isInteger(relockTtlSec) ||
-    relockTtlSec < 1 ||
-    relockTtlSec > 300
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'relockTtlSec must be an integer between 1 and 300 seconds',
-    );
-  }
+  const relockTtlSec = parseRelockTtlSec(body.relockTtlSec, 10);
 
   const offlineMode =
     body.offlineMode === undefined ? false : body.offlineMode;
@@ -203,23 +209,22 @@ export async function handleRegisterLock(
       { intentId, actionType: 'DOOR_REGISTERED' },
     );
   } catch (err) {
-    try {
-      await env.DB.prepare(
-        `UPDATE smart_locks SET status = 'inactive', sync_status = 'FAILED', updated_at = ?
-         WHERE id = ? AND org_id = ? AND sync_status = 'PENDING_SYNC'`,
-      )
-        .bind(nowSec, id, organization.id)
-        .run();
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'do_sync_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw err;
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Door registration coordinator outcome is ambiguous and pending reconciliation',
+      onDeterministicRejection: async () => {
+        await env.DB.prepare(
+          `UPDATE smart_locks SET status = 'inactive', sync_status = 'FAILED', updated_at = ?
+           WHERE id = ? AND org_id = ? AND sync_status = 'PENDING_SYNC'`,
+        )
+          .bind(nowSec, id, organization.id)
+          .run();
+      },
+    });
   }
 
   try {
@@ -357,22 +362,10 @@ export async function handleUpdateLock(
             );
           })();
 
-  const relockTtlSec =
-    body.relockTtlSec === undefined
-      ? existing.relock_ttl_sec
-      : body.relockTtlSec;
-  if (
-    typeof relockTtlSec !== 'number' ||
-    !Number.isInteger(relockTtlSec) ||
-    relockTtlSec < 1 ||
-    relockTtlSec > 300
-  ) {
-    throw new HttpError(
-      400,
-      'validation_error',
-      'relockTtlSec must be an integer between 1 and 300 seconds',
-    );
-  }
+  const relockTtlSec = parseRelockTtlSec(
+    body.relockTtlSec,
+    existing.relock_ttl_sec,
+  );
 
   const offlineMode =
     body.offlineMode === undefined
@@ -459,17 +452,14 @@ export async function handleUpdateLock(
       { intentId, actionType: 'DOOR_UPDATED' },
     );
   } catch (err) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'do_sync_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw err;
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Door update coordinator outcome is ambiguous and pending reconciliation',
+    });
   }
 
   try {
@@ -601,17 +591,14 @@ export async function handleDeactivateLock(
       { intentId, actionType: 'DOOR_DEACTIVATED' },
     );
   } catch (err) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'do_sync_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw err;
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Door deactivation coordinator outcome is ambiguous and pending reconciliation',
+    });
   }
 
   try {
@@ -712,36 +699,22 @@ export async function handleManualRelock(
       intentId,
       nowMs,
     });
+    if (!res.ok) {
+      throw new CoordinatorRejectionError(
+        res.error === 'zone_lockdown_active' ? 403 : 409,
+        res.error ?? 'relock_failed',
+        'Cannot manually relock door in current state',
+      );
+    }
   } catch (err) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'do_manual_relock_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw err;
-  }
-
-  if (!res.ok) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: res.error ?? 'relock_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw new HttpError(
-      res.error === 'zone_lockdown_active' ? 403 : 409,
-      res.error ?? 'relock_failed',
-      'Cannot manually relock door in current state',
-    );
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Manual door relock coordinator outcome is ambiguous and pending reconciliation',
+    });
   }
 
   try {
@@ -835,12 +808,56 @@ export async function handleActivateZoneLockdown(
   const nowMs = authOptions?.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const intentId = `lint-${crypto.randomUUID()}`;
+  const stub = getLockCoordinatorStub(env, organization.id, zoneId);
 
-  // Batch zone status flip, active telemetry ticket revocation, and durable audit intent
+  // Acquire DO revocation barrier before committing lockdown in D1 so in-flight broadcasts abort
+  let barrierGen: number | null = null;
+  try {
+    const barrierRes = await stub.beginTelemetryRevocationBarrier(
+      organization.id,
+      zoneId,
+      `lockdown: ${reason}`,
+      nowMs,
+      adminContext.administrator.id,
+    );
+    if (barrierRes.ok) {
+      barrierGen = barrierRes.barrierGeneration;
+    }
+  } catch {
+    barrierGen = null;
+  }
+
+  // Batch zone status flip, telemetry revocation generation bump, ticket revocation, and audit intent
   await env.DB.batch([
     env.DB.prepare(
-      `UPDATE zones SET status = 'lockdown' WHERE id = ? AND org_id = ?`,
-    ).bind(zoneId, organization.id),
+      barrierGen !== null
+        ? `UPDATE zones
+           SET status = 'lockdown',
+               telemetry_revocation_gen = CASE
+                 WHEN telemetry_revocation_pending = 0 AND last_telemetry_barrier_gen < ?
+                   THEN telemetry_revocation_gen + 1
+                 ELSE telemetry_revocation_gen
+               END,
+               last_telemetry_barrier_gen = CASE
+                 WHEN last_telemetry_barrier_gen < ? THEN ?
+                 ELSE last_telemetry_barrier_gen
+               END,
+               telemetry_revocation_pending = 0,
+               telemetry_lease_until_ms = 0
+           WHERE id = ? AND org_id = ?`
+        : `UPDATE zones
+           SET status = 'lockdown',
+               telemetry_revocation_gen = CASE
+                 WHEN telemetry_revocation_pending = 0 THEN telemetry_revocation_gen + 1
+                 ELSE telemetry_revocation_gen
+               END,
+               telemetry_revocation_pending = 1
+           WHERE id = ? AND org_id = ?`,
+    ).bind(
+      ...(barrierGen !== null
+        ? [barrierGen, barrierGen, barrierGen, zoneId, organization.id]
+        : [zoneId, organization.id]),
+    ),
     env.DB.prepare(
       `UPDATE ws_telemetry_tickets
        SET revoked_at = ?
@@ -858,8 +875,18 @@ export async function handleActivateZoneLockdown(
     }),
   ]);
 
-  const stub = getLockCoordinatorStub(env, organization.id, zoneId);
+  const updatedZoneRow = await env.DB.prepare(
+    'SELECT telemetry_revocation_gen FROM zones WHERE id = ? AND org_id = ? LIMIT 1',
+  )
+    .bind(zoneId, organization.id)
+    .first<{ telemetry_revocation_gen: number }>();
+
+  const lockdownPayloadJson = JSON.stringify({
+    d1RevocationGen: updatedZoneRow?.telemetry_revocation_gen ?? null,
+  });
+
   let lockdownRes;
+  let lockdownRpcAttempted = false;
   try {
     // Ensure all registered D1 doors exist inside LockCoordinatorDO before locking down
     const zoneDoorsRes = await env.DB.prepare(
@@ -877,16 +904,18 @@ export async function handleActivateZoneLockdown(
       );
     }
 
+    lockdownRpcAttempted = true;
     lockdownRes = await stub.activateZoneLockdown({
       orgId: organization.id,
       zoneId,
       actorAdminId: adminContext.administrator.id,
       reason,
       intentId,
+      d1RevocationGen: updatedZoneRow?.telemetry_revocation_gen,
       nowMs,
     });
     if (!lockdownRes.ok) {
-      throw new HttpError(
+      throw new CoordinatorRejectionError(
         500,
         'lockdown_failed',
         `Failed to activate zone lockdown (${lockdownRes.error ?? 'unknown'})`,
@@ -900,24 +929,48 @@ export async function handleActivateZoneLockdown(
         zoneId,
         `lockdown: ${reason}`,
         nowMs,
+        adminContext.administrator.id,
+        updatedZoneRow?.telemetry_revocation_gen,
       );
     } catch {
       // Best-effort socket closure
     }
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'lockdown_failed',
-      });
-    } catch {
-      // Preserve primary error
+    if (!lockdownRpcAttempted) {
+      try {
+        await markAdminActionIntentFailed(env.DB, {
+          orgId: organization.id,
+          intentId,
+          nowSec,
+          lastError: err instanceof Error ? err.message : 'lockdown_sync_failed',
+        });
+      } catch {
+        // Preserve primary error
+      }
+      throw err;
     }
-    throw err;
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Zone lockdown coordinator outcome is ambiguous and pending reconciliation',
+      payloadJson: lockdownPayloadJson,
+    });
   }
 
   try {
+    const extraStatements: D1PreparedStatement[] = [];
+    if (updatedZoneRow?.telemetry_revocation_gen !== undefined) {
+      extraStatements.push(
+        env.DB.prepare(
+          `UPDATE zones
+           SET telemetry_revocation_pending = 0,
+               telemetry_lease_until_ms = 0
+           WHERE id = ? AND org_id = ? AND telemetry_revocation_gen <= ?`,
+        ).bind(zoneId, organization.id, updatedZoneRow.telemetry_revocation_gen),
+      );
+    }
     await finalizeAdminActionWithAudit(env.DB, {
       orgId: organization.id,
       intentId,
@@ -928,6 +981,7 @@ export async function handleActivateZoneLockdown(
       reason,
       affectedDoorsCount: lockdownRes.doors.length,
       nowSec,
+      extraStatements,
     });
   } catch (err) {
     try {
@@ -937,6 +991,7 @@ export async function handleActivateZoneLockdown(
         affectedDoorsCount: lockdownRes.doors.length,
         nowSec,
         lastError: err instanceof Error ? err.message : 'audit_finalization_failed',
+        payloadJson: lockdownPayloadJson,
       });
     } catch {
       // Intent remains PENDING for reconciliation
@@ -1029,40 +1084,22 @@ export async function handleReleaseZoneLockdown(
       intentId,
       nowMs,
     });
+    if (!releaseRes.ok) {
+      throw new CoordinatorRejectionError(
+        500,
+        'lockdown_release_failed',
+        `Failed to release zone lockdown (${releaseRes.error ?? 'unknown'})`,
+      );
+    }
   } catch (err) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: err instanceof Error ? err.message : 'do_release_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw new HttpError(
-      500,
-      'lockdown_release_failed',
-      'Failed to release zone lockdown in coordinator',
-    );
-  }
-
-  if (!releaseRes.ok) {
-    try {
-      await markAdminActionIntentFailed(env.DB, {
-        orgId: organization.id,
-        intentId,
-        nowSec,
-        lastError: releaseRes.error ?? 'lockdown_release_failed',
-      });
-    } catch {
-      // Preserve primary error
-    }
-    throw new HttpError(
-      500,
-      'lockdown_release_failed',
-      `Failed to release zone lockdown (${releaseRes.error ?? 'unknown'})`,
-    );
+    return handleAdminCoordinatorError(env.DB, {
+      err,
+      orgId: organization.id,
+      intentId,
+      nowSec,
+      ambiguousMessage:
+        'Zone lockdown release coordinator outcome is ambiguous and pending reconciliation',
+    });
   }
 
   try {

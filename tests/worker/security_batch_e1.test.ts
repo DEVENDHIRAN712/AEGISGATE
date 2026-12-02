@@ -14,6 +14,10 @@ import migration0011 from '../../migrations/0011_lock_request_idempotency.sql?ra
 import migration0012 from '../../migrations/0012_lock_request_fencing.sql?raw';
 import migration0013 from '../../migrations/0013_batch_e1_admin_audit.sql?raw';
 import migration0014 from '../../migrations/0014_batch_e1_registry_sync.sql?raw';
+import migration0015 from '../../migrations/0015_batch_e2_telemetry_revocation.sql?raw';
+import migration0016 from '../../migrations/0016_batch_e2_revocation_barrier.sql?raw';
+import migration0017 from '../../migrations/0017_batch_e3_audit_immutability.sql?raw';
+import migration0018 from '../../migrations/0018_batch_e2_3_telemetry_lease.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type {
   DeviceRecord,
@@ -60,6 +64,15 @@ async function applySqlScript(db: D1Database, rawSql: string): Promise<void> {
     .filter((s) => s.length > 0);
   for (const stmt of statements) {
     await db.prepare(stmt).run();
+  }
+}
+
+async function applySqlExec(db: D1Database, rawSql: string): Promise<void> {
+  const cleaned = stripSqlComments(rawSql)
+    .replace(/\r?\n/g, ' ')
+    .trim();
+  if (cleaned.length > 0) {
+    await db.exec(cleaned);
   }
 }
 
@@ -417,6 +430,10 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
     await applySqlScript(typedEnv.DB, migration0012);
     await applySqlScript(typedEnv.DB, migration0013);
     await applySqlScript(typedEnv.DB, migration0014);
+    await applySqlScript(typedEnv.DB, migration0015);
+    await applySqlScript(typedEnv.DB, migration0016);
+    await applySqlExec(typedEnv.DB, migration0017);
+    await applySqlScript(typedEnv.DB, migration0018);
     await applySqlScript(typedEnv.DB, seedSql);
 
     signingKey = await generateRsaSigningPair('e1-key-1');
@@ -491,12 +508,6 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
     ).run();
     await typedEnv.DB.prepare(
       `DELETE FROM lock_admin_action_intents WHERE org_id = 'org-northstar'`,
-    ).run();
-    await typedEnv.DB.prepare(
-      `DELETE FROM lock_admin_actions WHERE org_id = 'org-northstar'`,
-    ).run();
-    await typedEnv.DB.prepare(
-      `DELETE FROM lock_access_history WHERE org_id = 'org-northstar'`,
     ).run();
     await typedEnv.DB.prepare(
       `DELETE FROM security_events WHERE org_id = 'org-northstar'`,
@@ -744,7 +755,16 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
         envOverrides: { LOCK_COORDINATOR: faultyLockNamespace },
       },
     );
-    expect(releaseFailRes.status).toBe(500);
+    expect(releaseFailRes.status).toBe(503);
+    expect(((await releaseFailRes.json()) as { code?: string }).code).toBe(
+      'admin_action_ambiguous',
+    );
+    const pendingReleaseIntent = await typedEnv.DB.prepare(
+      `SELECT status FROM lock_admin_action_intents
+       WHERE org_id = 'org-northstar' AND zone_id = 'zone-ns-cryo' AND action_type = 'ZONE_LOCKDOWN_RELEASED'
+       ORDER BY created_at DESC LIMIT 1`,
+    ).first<{ status: string }>();
+    expect(pendingReleaseIntent?.status).toBe('PENDING');
 
     // D1 zone MUST still be 'lockdown'
     const zoneRow = await typedEnv.DB.prepare(
@@ -1376,6 +1396,10 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       }),
     } as unknown as Env['RISK_WINDOW'];
 
+    const histBefore = await typedEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM lock_access_history WHERE org_id = 'org-northstar'`,
+    ).first<{ cnt: number }>();
+
     const res = await callSignedAccess(
       door.id,
       alice,
@@ -1394,11 +1418,11 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
     const secCount = await typedEnv.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM security_events WHERE org_id = 'org-northstar'`,
     ).first<{ cnt: number }>();
-    const histCount = await typedEnv.DB.prepare(
+    const histAfter = await typedEnv.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM lock_access_history WHERE org_id = 'org-northstar'`,
     ).first<{ cnt: number }>();
     expect(Number(secCount?.cnt ?? 0)).toBe(0);
-    expect(Number(histCount?.cnt ?? 0)).toBe(0);
+    expect(Number(histAfter?.cnt ?? 0)).toBe(Number(histBefore?.cnt ?? 0));
   });
 
   it('Batch E1.1: concurrent pre-proof bursts enforce 10/60s limit and isolate by org/actor', async () => {
@@ -2056,7 +2080,13 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       ),
     );
     // Flush any expired doors from prior tests
-    await stub.listZoneDoorStatuses('org-northstar', 'zone-ns-cryo', nowMs);
+    await runInDurableObject(stub, async (inst) => {
+      await (
+        inst as unknown as {
+          recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+        }
+      ).recoverExpiredAndMissingAlarms(nowMs);
+    });
 
     const u1 = await stub.unlockDoor({
       orgId: 'org-northstar',
@@ -2079,7 +2109,15 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       expect(await state.storage.getAlarm()).toBeNull();
     });
 
-    // getDoorStatus before deadline reconstructs the missing alarm
+    // Alarm recovery before deadline reconstructs the missing alarm (while GET stays read-only)
+    await runInDurableObject(stub, async (inst, state) => {
+      await (
+        inst as unknown as {
+          recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+        }
+      ).recoverExpiredAndMissingAlarms(nowMs + 5_000);
+      expect(await state.storage.getAlarm()).toBe(expectedRelockAt);
+    });
     const beforeExp = await stub.getDoorStatus(
       'org-northstar',
       'zone-ns-cryo',
@@ -2087,26 +2125,22 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       nowMs + 5_000,
     );
     expect(beforeExp.door?.lockState).toBe('UNLOCKED');
-    await runInDurableObject(stub, async (_inst, state) => {
-      expect(await state.storage.getAlarm()).toBe(expectedRelockAt);
+
+    // 2. Advance past deadline -> alarm recovery commits relock cleanly with exactly 1 AUTO_RELOCK
+    await runInDurableObject(stub, async (inst) => {
+      const r = inst as unknown as {
+        recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+      };
+      await r.recoverExpiredAndMissingAlarms(expectedRelockAt + 1_000);
+      await r.recoverExpiredAndMissingAlarms(expectedRelockAt + 2_000);
     });
-
-    // 2. Advance past deadline -> getDoorStatus recovers expired deadline cleanly with exactly 1 AUTO_RELOCK
     const afterExp = await stub.getDoorStatus(
-      'org-northstar',
-      'zone-ns-cryo',
-      door.id,
-      expectedRelockAt + 1_000,
-    );
-    expect(afterExp.door?.lockState).toBe('LOCKED');
-
-    // Second check must not emit duplicate AUTO_RELOCK events
-    await stub.getDoorStatus(
       'org-northstar',
       'zone-ns-cryo',
       door.id,
       expectedRelockAt + 2_000,
     );
+    expect(afterExp.door?.lockState).toBe('LOCKED');
     const eventsRes = await stub.getRecentEvents(
       'org-northstar',
       'zone-ns-cryo',
@@ -2184,7 +2218,13 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       ),
     );
     // Flush any prior expired doors in this zone
-    await stub.listZoneDoorStatuses('org-northstar', 'zone-ns-cryo', nowMs);
+    await runInDurableObject(stub, async (inst) => {
+      await (
+        inst as unknown as {
+          recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+        }
+      ).recoverExpiredAndMissingAlarms(nowMs);
+    });
 
     // Inject SQLite failure on lock_command_log insert AFTER setAlarm succeeds
     await runInDurableObject(stub, async (_inst, state) => {
@@ -2277,7 +2317,13 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
         getLockCoordinatorKey('org-northstar', 'zone-ns-cryo'),
       ),
     );
-    await stub.listZoneDoorStatuses('org-northstar', 'zone-ns-cryo', nowMs);
+    await runInDurableObject(stub, async (inst) => {
+      await (
+        inst as unknown as {
+          recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+        }
+      ).recoverExpiredAndMissingAlarms(nowMs);
+    });
 
     // 1. Unlock Door A (60s TTL) -> alarm armed at nowMs + 60_000
     const unlockA = await stub.unlockDoor({
@@ -2337,22 +2383,21 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
     );
     expect(doorBStatus.door?.lockState).toBe('LOCKED');
 
-    // 3. Door A relocks at its original deadline with exactly 1 AUTO_RELOCK event
+    // 3. Door A relocks at its original deadline via alarm recovery with exactly 1 AUTO_RELOCK event
+    await runInDurableObject(stub, async (inst) => {
+      const r = inst as unknown as {
+        recoverExpiredAndMissingAlarms: (t: number) => Promise<unknown>;
+      };
+      await r.recoverExpiredAndMissingAlarms(doorADeadline + 1_000);
+      await r.recoverExpiredAndMissingAlarms(doorADeadline + 2_000);
+    });
     const doorAAfterDeadline = await stub.getDoorStatus(
-      'org-northstar',
-      'zone-ns-cryo',
-      doorA.id,
-      doorADeadline + 1_000,
-    );
-    expect(doorAAfterDeadline.door?.lockState).toBe('LOCKED');
-
-    // Second check must not emit duplicate AUTO_RELOCK
-    await stub.getDoorStatus(
       'org-northstar',
       'zone-ns-cryo',
       doorA.id,
       doorADeadline + 2_000,
     );
+    expect(doorAAfterDeadline.door?.lockState).toBe('LOCKED');
     const eventsRes = await stub.getRecentEvents(
       'org-northstar',
       'zone-ns-cryo',
@@ -2363,5 +2408,441 @@ describe('Phase 8 Security Remediation Batch E1: Admin Audit, Lockdown Reliabili
       (e) => e.door_id === doorA.id && e.event_type === 'AUTO_RELOCK',
     );
     expect(doorARelocks.length).toBe(1);
+  });
+
+  it('Hardening A (MEDIUM-2): ambiguous DO RPC timeout preserves PENDING, recovers COMMITTED without re-execution, keeps PENDING while DO down, and handles deterministic rejections & concurrent reconciliation', async () => {
+    const nowMs = Date.now() + 30_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const alice = await issueCfJwt(
+      'alice.vance@northstar.example',
+      'cf-sub-alice-001',
+      nowMs,
+    );
+    const stub = typedEnv.LOCK_COORDINATOR.get(
+      typedEnv.LOCK_COORDINATOR.idFromName(
+        getLockCoordinatorKey('org-northstar', 'zone-ns-cryo'),
+      ),
+    );
+
+    // 1. DO commits DOOR_REGISTERED, then RPC throws timeout -> 503 admin_action_ambiguous + intent stays PENDING
+    let regSyncCalls = 0;
+    const ambiguousRegName = `Ambiguous Reg Door ${crypto.randomUUID()}`;
+    const timeoutAfterCommitRegNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const real = typedEnv.LOCK_COORDINATOR.get(id);
+        return {
+          syncRegisteredDoor: async (input: Parameters<typeof real.syncRegisteredDoor>[0]) => {
+            regSyncCalls += 1;
+            const res = await real.syncRegisteredDoor(input);
+            expect(res.ok).toBe(true);
+            throw new Error('Injected DO RPC timeout after DOOR_REGISTERED commit');
+          },
+        };
+      },
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const regTimeoutRes = await callApi('POST', '/api/locks', alice, {
+      orgId: 'org-northstar',
+      nowMs,
+      body: {
+        zoneId: 'zone-ns-cryo',
+        name: ambiguousRegName,
+        relockTtlSec: 45,
+      },
+      envOverrides: { LOCK_COORDINATOR: timeoutAfterCommitRegNs },
+    });
+    expect(regTimeoutRes.status).toBe(503);
+    const regTimeoutBody = (await regTimeoutRes.json()) as { code?: string };
+    expect(regTimeoutBody.code).toBe('admin_action_ambiguous');
+
+    const pendingRegDoor = await typedEnv.DB.prepare(
+      `SELECT id, status, sync_status FROM smart_locks WHERE org_id = 'org-northstar' AND name = ?`,
+    )
+      .bind(ambiguousRegName)
+      .first<{ id: string; status: string; sync_status: string }>();
+    expect(pendingRegDoor).not.toBeNull();
+    expect(pendingRegDoor?.status).toBe('inactive');
+    expect(pendingRegDoor?.sync_status).toBe('PENDING_SYNC');
+
+    const pendingRegIntent = await typedEnv.DB.prepare(
+      `SELECT id, status FROM lock_admin_action_intents WHERE org_id = 'org-northstar' AND door_id = ? AND action_type = 'DOOR_REGISTERED'`,
+    )
+      .bind(pendingRegDoor!.id)
+      .first<{ id: string; status: string }>();
+    expect(pendingRegIntent?.status).toBe('PENDING');
+
+    // 2. While DO is unavailable during reconciliation, intent MUST remain PENDING
+    const unavailableNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: () => ({
+        getAdminIntentOutcome: async () => {
+          throw new Error('DO unavailable during reconciliation');
+        },
+        cancelAdminIntent: async () => {
+          throw new Error('DO unavailable');
+        },
+      }),
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const recDown = await reconcilePendingAdminActionAudits(
+      makeTestEnv({ LOCK_COORDINATOR: unavailableNs }),
+      'org-northstar',
+      nowSec + 60,
+    );
+    expect(recDown.finalizedCount).toBe(0);
+    expect(recDown.failedCount).toBe(0);
+
+    const stillPending = await typedEnv.DB.prepare(
+      `SELECT status FROM lock_admin_action_intents WHERE id = ?`,
+    )
+      .bind(pendingRegIntent!.id)
+      .first<{ status: string }>();
+    expect(stillPending?.status).toBe('PENDING');
+
+    // 3. Concurrent reconciliation finalizes DO_COMMITTED / COMMITTED once with zero duplicate audits & zero DO re-execution
+    const regCallsBeforeRec = regSyncCalls;
+    const [conc1, conc2, concListRes] = await Promise.all([
+      reconcilePendingAdminActionAudits(makeTestEnv(), 'org-northstar', nowSec + 2),
+      reconcilePendingAdminActionAudits(makeTestEnv(), 'org-northstar', nowSec + 2),
+      callApi('GET', '/api/locks/admin-actions', alice, {
+        orgId: 'org-northstar',
+        nowMs: nowMs + 2_000,
+      }),
+    ]);
+    expect(concListRes.status).toBe(200);
+    expect(conc1.finalizedCount + conc2.finalizedCount).toBeGreaterThanOrEqual(0);
+    expect(regSyncCalls).toBe(regCallsBeforeRec); // Never re-executed DO operation
+
+    const syncedRegDoor = await typedEnv.DB.prepare(
+      `SELECT status, sync_status FROM smart_locks WHERE id = ?`,
+    )
+      .bind(pendingRegDoor!.id)
+      .first<{ status: string; sync_status: string }>();
+    expect(syncedRegDoor?.status).toBe('active');
+    expect(syncedRegDoor?.sync_status).toBe('SYNCED');
+
+    const regAudits = await typedEnv.DB.prepare(
+      `SELECT id, actor_admin_id, door_id, action_type FROM lock_admin_actions WHERE org_id = 'org-northstar' AND door_id = ? AND action_type = 'DOOR_REGISTERED'`,
+    )
+      .bind(pendingRegDoor!.id)
+      .all<{ id: string; actor_admin_id: string; door_id: string; action_type: string }>();
+    expect((regAudits.results ?? []).length).toBe(1);
+    expect(regAudits.results?.[0]?.actor_admin_id).toBe('adm-alice');
+
+    // 4. Ambiguous RPC timeouts on PATCH /update and POST /lock recover updated registry & audit cleanly
+    const updatedName = `Recovered Updated Door ${crypto.randomUUID()}`;
+    const timeoutAfterCommitUpdateNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const real = typedEnv.LOCK_COORDINATOR.get(id);
+        return {
+          syncRegisteredDoor: async (input: Parameters<typeof real.syncRegisteredDoor>[0]) => {
+            const res = await real.syncRegisteredDoor(input);
+            expect(res.ok).toBe(true);
+            throw new Error('Injected DO RPC timeout after DOOR_UPDATED commit');
+          },
+          manualRelockDoor: async (input: Parameters<typeof real.manualRelockDoor>[0]) => {
+            const res = await real.manualRelockDoor(input);
+            expect(res.ok).toBe(true);
+            throw new Error('Injected DO RPC timeout after DOOR_MANUAL_LOCK commit');
+          },
+        };
+      },
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const patchTimeoutRes = await callApi('PATCH', `/api/locks/${pendingRegDoor!.id}`, alice, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 3_000,
+      body: { name: updatedName, relockTtlSec: 120 },
+      envOverrides: { LOCK_COORDINATOR: timeoutAfterCommitUpdateNs },
+    });
+    expect(patchTimeoutRes.status).toBe(503);
+    expect(((await patchTimeoutRes.json()) as { code?: string }).code).toBe(
+      'admin_action_ambiguous',
+    );
+
+    const relockTimeoutRes = await callApi('POST', `/api/locks/${pendingRegDoor!.id}/lock`, alice, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 4_000,
+      envOverrides: { LOCK_COORDINATOR: timeoutAfterCommitUpdateNs },
+    });
+    expect(relockTimeoutRes.status).toBe(503);
+
+    // Immediate reconciliation recovers BOTH DOOR_UPDATED (including smart_locks fields) & DOOR_MANUAL_LOCK
+    const actionsAfterRes = await callApi('GET', '/api/locks/admin-actions', alice, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 5_000,
+    });
+    expect(actionsAfterRes.status).toBe(200);
+    const actionsList = ((await actionsAfterRes.json()) as { actions: LockAdminActionRecord[] }).actions;
+    expect(
+      actionsList.some((a) => a.doorId === pendingRegDoor!.id && a.actionType === 'DOOR_UPDATED'),
+    ).toBe(true);
+    expect(
+      actionsList.some((a) => a.doorId === pendingRegDoor!.id && a.actionType === 'DOOR_MANUAL_LOCK'),
+    ).toBe(true);
+
+    const finalUpdatedDoor = await typedEnv.DB.prepare(
+      `SELECT name, relock_ttl_sec, sync_status FROM smart_locks WHERE id = ?`,
+    )
+      .bind(pendingRegDoor!.id)
+      .first<{ name: string; relock_ttl_sec: number; sync_status: string }>();
+    expect(finalUpdatedDoor?.name).toBe(updatedName);
+    expect(finalUpdatedDoor?.relock_ttl_sec).toBe(120);
+    expect(finalUpdatedDoor?.sync_status).toBe('SYNCED');
+
+    // 4b. Ambiguous RPC timeout on POST /deactivate leaves D1 active until reconciled -> inactive + audit
+    const deactTimeoutRes = await callApi(
+      'POST',
+      `/api/locks/${pendingRegDoor!.id}/deactivate`,
+      alice,
+      {
+        orgId: 'org-northstar',
+        nowMs: nowMs + 5_500,
+        envOverrides: { LOCK_COORDINATOR: timeoutAfterCommitUpdateNs },
+      },
+    );
+    expect(deactTimeoutRes.status).toBe(503);
+    expect(((await deactTimeoutRes.json()) as { code?: string }).code).toBe(
+      'admin_action_ambiguous',
+    );
+    const doorBeforeDeactRec = await typedEnv.DB.prepare(
+      `SELECT status FROM smart_locks WHERE id = ?`,
+    )
+      .bind(pendingRegDoor!.id)
+      .first<{ status: string }>();
+    expect(doorBeforeDeactRec?.status).toBe('active');
+
+    const actionsAfterDeactRes = await callApi('GET', '/api/locks/admin-actions', alice, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 5_600,
+    });
+    expect(actionsAfterDeactRes.status).toBe(200);
+    const deactActions = (
+      (await actionsAfterDeactRes.json()) as { actions: LockAdminActionRecord[] }
+    ).actions;
+    expect(
+      deactActions.some(
+        (a) => a.doorId === pendingRegDoor!.id && a.actionType === 'DOOR_DEACTIVATED',
+      ),
+    ).toBe(true);
+    const doorAfterDeactRec = await typedEnv.DB.prepare(
+      `SELECT status, sync_status FROM smart_locks WHERE id = ?`,
+    )
+      .bind(pendingRegDoor!.id)
+      .first<{ status: string; sync_status: string }>();
+    expect(doorAfterDeactRec?.status).toBe('inactive');
+    expect(doorAfterDeactRec?.sync_status).toBe('SYNCED');
+
+    // 5. DO reports REJECTED on a PENDING intent -> reconciler marks intent FAILED with zero audit rows
+    const rejIntentId = `lint-do-rejected-${crypto.randomUUID()}`;
+    const rejRes = await stub.manualRelockDoor({
+      orgId: 'org-northstar',
+      zoneId: 'zone-ns-cryo',
+      doorId: 'nonexistent-door-id',
+      actorAdminId: 'adm-alice',
+      reason: 'manual_admin_relock',
+      intentId: rejIntentId,
+      nowMs: nowMs + 6_000,
+    });
+    expect(rejRes.ok).toBe(false);
+
+    await typedEnv.DB.prepare(
+      `INSERT INTO lock_admin_action_intents (
+         id, org_id, actor_admin_id, zone_id, door_id, action_type, reason,
+         status, affected_doors_count, last_error, created_at, updated_at
+       ) VALUES (?, 'org-northstar', 'adm-alice', 'zone-ns-cryo', 'nonexistent-door-id',
+         'DOOR_MANUAL_LOCK', 'Manual administrator relock', 'PENDING', 0, 'ambiguous_do_rpc:timeout', ?, ?)`,
+    )
+      .bind(rejIntentId, nowSec + 6, nowSec + 6)
+      .run();
+
+    const recRej = await reconcilePendingAdminActionAudits(
+      makeTestEnv(),
+      'org-northstar',
+      nowSec + 7,
+    );
+    expect(recRej.failedCount).toBe(1);
+    const rejIntentRow = await typedEnv.DB.prepare(
+      `SELECT status FROM lock_admin_action_intents WHERE id = ?`,
+    )
+      .bind(rejIntentId)
+      .first<{ status: string }>();
+    expect(rejIntentRow?.status).toBe('FAILED');
+    const rejAuditRow = await typedEnv.DB.prepare(
+      `SELECT id FROM lock_admin_actions WHERE id = ?`,
+    )
+      .bind(`lact-${rejIntentId}`)
+      .first();
+    expect(rejAuditRow).toBeNull();
+  });
+
+  it('Hardening A (MEDIUM-2): lockdown clears pending telemetry state after barrier failure and recovers ambiguous lockdown timeout cleanly', async () => {
+    const nowMs = Date.now() + 50_000;
+    const frank = await issueCfJwt(
+      'frank.hale@northstar.example',
+      'cf-sub-frank-005',
+      nowMs,
+    );
+    const door = await registerDoor(frank, 'zone-ns-cryo', nowMs, 30);
+
+    // Seed non-zero telemetry_lease_until_ms before lockdown
+    await typedEnv.DB.prepare(
+      `UPDATE zones SET telemetry_lease_until_ms = ? WHERE id = 'zone-ns-cryo' AND org_id = 'org-northstar'`,
+    )
+      .bind(nowMs + 4_000)
+      .run();
+
+    // 1. Barrier fails initially (setting D1 telemetry_revocation_pending = 1), then activateZoneLockdown succeeds
+    const barrierFailOnlyNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const real = typedEnv.LOCK_COORDINATOR.get(id);
+        return {
+          beginTelemetryRevocationBarrier: async () => {
+            throw new Error('Transient barrier failure before lockdown');
+          },
+          syncRegisteredDoor: (input: Parameters<typeof real.syncRegisteredDoor>[0]) =>
+            real.syncRegisteredDoor(input),
+          activateZoneLockdown: (input: Parameters<typeof real.activateZoneLockdown>[0]) =>
+            real.activateZoneLockdown(input),
+          closeTelemetryConnections: (
+            ...args: Parameters<typeof real.closeTelemetryConnections>
+          ) => real.closeTelemetryConnections(...args),
+          getDoorStatus: (...args: Parameters<typeof real.getDoorStatus>) =>
+            real.getDoorStatus(...args),
+        };
+      },
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const lockRes = await callApi('POST', '/api/zones/zone-ns-cryo/lockdown', frank, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 100,
+      body: { reason: 'Barrier fallback lockdown recovery test' },
+      envOverrides: { LOCK_COORDINATOR: barrierFailOnlyNs },
+    });
+    expect(lockRes.status).toBe(200);
+
+    const zoneAfterLock = await typedEnv.DB.prepare(
+      `SELECT status, telemetry_revocation_pending, telemetry_lease_until_ms
+       FROM zones WHERE id = 'zone-ns-cryo' AND org_id = 'org-northstar'`,
+    ).first<{
+      status: string;
+      telemetry_revocation_pending: number;
+      telemetry_lease_until_ms: number;
+    }>();
+    expect(zoneAfterLock?.status).toBe('lockdown');
+    expect(zoneAfterLock?.telemetry_revocation_pending).toBe(0);
+    expect(zoneAfterLock?.telemetry_lease_until_ms).toBe(0);
+
+    // 2. Release lockdown ambiguously (DO commits release, RPC throws -> 503 -> reconciled to normal + audit)
+    const releaseTimeoutNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const real = typedEnv.LOCK_COORDINATOR.get(id);
+        return {
+          releaseZoneLockdown: async (
+            input: Parameters<typeof real.releaseZoneLockdown>[0],
+          ) => {
+            const r = await real.releaseZoneLockdown(input);
+            expect(r.ok).toBe(true);
+            throw new Error('Injected DO RPC timeout after releaseZoneLockdown commit');
+          },
+        };
+      },
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const relTimeoutRes = await callApi(
+      'POST',
+      '/api/zones/zone-ns-cryo/lockdown/release',
+      frank,
+      {
+        orgId: 'org-northstar',
+        nowMs: nowMs + 500,
+        body: { reason: 'Ambiguous release recovery' },
+        envOverrides: { LOCK_COORDINATOR: releaseTimeoutNs },
+      },
+    );
+    expect(relTimeoutRes.status).toBe(503);
+    expect(((await relTimeoutRes.json()) as { code?: string }).code).toBe(
+      'admin_action_ambiguous',
+    );
+
+    const actionsRes = await callApi('GET', '/api/locks/admin-actions', frank, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 600,
+    });
+    expect(actionsRes.status).toBe(200);
+
+    const zoneRecovered = await typedEnv.DB.prepare(
+      `SELECT status FROM zones WHERE id = 'zone-ns-cryo' AND org_id = 'org-northstar'`,
+    ).first<{ status: string }>();
+    expect(zoneRecovered?.status).toBe('normal');
+
+    // 3. Barrier fails AND activateZoneLockdown commits then RPC throws -> 503 -> reconciliation clears pending & finalizes audit
+    await typedEnv.DB.prepare(
+      `UPDATE zones SET telemetry_lease_until_ms = ? WHERE id = 'zone-ns-cryo' AND org_id = 'org-northstar'`,
+    )
+      .bind(nowMs + 8_000)
+      .run();
+
+    const lockdownTimeoutNs = {
+      idFromName: (name: string) => typedEnv.LOCK_COORDINATOR.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const real = typedEnv.LOCK_COORDINATOR.get(id);
+        return {
+          beginTelemetryRevocationBarrier: async () => {
+            throw new Error('Barrier failed');
+          },
+          syncRegisteredDoor: (input: Parameters<typeof real.syncRegisteredDoor>[0]) =>
+            real.syncRegisteredDoor(input),
+          activateZoneLockdown: async (
+            input: Parameters<typeof real.activateZoneLockdown>[0],
+          ) => {
+            const r = await real.activateZoneLockdown(input);
+            expect(r.ok).toBe(true);
+            throw new Error('Injected DO RPC timeout after activateZoneLockdown commit');
+          },
+          closeTelemetryConnections: (
+            ...args: Parameters<typeof real.closeTelemetryConnections>
+          ) => real.closeTelemetryConnections(...args),
+        };
+      },
+    } as unknown as Env['LOCK_COORDINATOR'];
+
+    const lockTimeoutRes = await callApi(
+      'POST',
+      '/api/zones/zone-ns-cryo/lockdown',
+      frank,
+      {
+        orgId: 'org-northstar',
+        nowMs: nowMs + 1_000,
+        body: { reason: 'Ambiguous lockdown recovery' },
+        envOverrides: { LOCK_COORDINATOR: lockdownTimeoutNs },
+      },
+    );
+    expect(lockTimeoutRes.status).toBe(503);
+    expect(((await lockTimeoutRes.json()) as { code?: string }).code).toBe(
+      'admin_action_ambiguous',
+    );
+
+    const recActionsRes = await callApi('GET', '/api/locks/admin-actions', frank, {
+      orgId: 'org-northstar',
+      nowMs: nowMs + 1_100,
+    });
+    expect(recActionsRes.status).toBe(200);
+    const zoneReconciled = await typedEnv.DB.prepare(
+      `SELECT status, telemetry_revocation_pending, telemetry_lease_until_ms
+       FROM zones WHERE id = 'zone-ns-cryo' AND org_id = 'org-northstar'`,
+    ).first<{
+      status: string;
+      telemetry_revocation_pending: number;
+      telemetry_lease_until_ms: number;
+    }>();
+    expect(zoneReconciled?.status).toBe('lockdown');
+    expect(zoneReconciled?.telemetry_revocation_pending).toBe(0);
+    expect(zoneReconciled?.telemetry_lease_until_ms).toBe(0);
+    expect(door.id).toBeTruthy();
   });
 });

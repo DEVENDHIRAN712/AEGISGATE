@@ -5,6 +5,7 @@ import type {
 } from '../../shared/types/devices';
 import type { EmployeeStatus } from '../../shared/types/rbac';
 import { AuthError } from '../auth/jwt';
+import { getRiskWindowStub } from '../do/keys';
 import type { Env } from '../env';
 import { readBoundedBodyBytes } from '../utils/http';
 import {
@@ -204,8 +205,7 @@ export async function verifySignedDeviceRequest(
   const effectiveNonceTtlMs =
     Math.max(NONCE_TTL_MS, timestampMs - nowMs + MAX_CLOCK_SKEW_MS) +
     NONCE_EXPIRY_SAFETY_MARGIN_MS;
-  const riskDoId = env.RISK_WINDOW.idFromName(`nonce:${orgId}:${deviceId}`);
-  const riskStub = env.RISK_WINDOW.get(riskDoId);
+  const riskStub = getRiskWindowStub(env, 'nonce', orgId, deviceId);
   const { accepted, rejectedReason } = await riskStub.consumeNonce({
     orgId,
     deviceId,

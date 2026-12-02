@@ -14,6 +14,10 @@ import migration0011 from '../../migrations/0011_lock_request_idempotency.sql?ra
 import migration0012 from '../../migrations/0012_lock_request_fencing.sql?raw';
 import migration0013 from '../../migrations/0013_batch_e1_admin_audit.sql?raw';
 import migration0014 from '../../migrations/0014_batch_e1_registry_sync.sql?raw';
+import migration0015 from '../../migrations/0015_batch_e2_telemetry_revocation.sql?raw';
+import migration0016 from '../../migrations/0016_batch_e2_revocation_barrier.sql?raw';
+import migration0017 from '../../migrations/0017_batch_e3_audit_immutability.sql?raw';
+import migration0018 from '../../migrations/0018_batch_e2_3_telemetry_lease.sql?raw';
 import seedSql from '../../seeds/local_seed.sql?raw';
 import type {
   DeviceRecord,
@@ -62,6 +66,15 @@ async function applySqlScript(db: D1Database, rawSql: string): Promise<void> {
     .filter((s) => s.length > 0);
   for (const stmt of statements) {
     await db.prepare(stmt).run();
+  }
+}
+
+async function applySqlExec(db: D1Database, rawSql: string): Promise<void> {
+  const cleaned = stripSqlComments(rawSql)
+    .replace(/\r?\n/g, ' ')
+    .trim();
+  if (cleaned.length > 0) {
+    await db.exec(cleaned);
   }
 }
 
@@ -394,6 +407,10 @@ describe('Phase 8 Security Remediation Batch D: Door Access Safety & Idempotency
     await applySqlScript(typedEnv.DB, migration0012);
     await applySqlScript(typedEnv.DB, migration0013);
     await applySqlScript(typedEnv.DB, migration0014);
+    await applySqlScript(typedEnv.DB, migration0015);
+    await applySqlScript(typedEnv.DB, migration0016);
+    await applySqlExec(typedEnv.DB, migration0017);
+    await applySqlScript(typedEnv.DB, migration0018);
     await applySqlScript(typedEnv.DB, seedSql);
     signingKey = await generateRsaSigningPair('batchd-key-1');
 

@@ -37,14 +37,15 @@ export function classifySecurityEventSeverity(
   }
 }
 
-export async function recordSecurityEvent(
+export function buildSecurityEventStatement(
   db: D1Database,
-  input: RecordSecurityEventInput,
-): Promise<string> {
-  const id = `sevt-${crypto.randomUUID()}`;
-  await db
+  input: RecordSecurityEventInput & { eventId?: string },
+): { id: string; statement: D1PreparedStatement } {
+  const id = input.eventId ?? `sevt-${crypto.randomUUID()}`;
+  const insertVerb = input.eventId ? 'INSERT OR IGNORE INTO' : 'INSERT INTO';
+  const statement = db
     .prepare(
-      `INSERT INTO security_events (
+      `${insertVerb} security_events (
          id, org_id, actor_admin_id, employee_id, device_id, zone_id,
          event_type, severity, reason_code, detail, decision_id, created_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -62,8 +63,16 @@ export async function recordSecurityEvent(
       input.detail,
       input.decisionId ?? null,
       input.createdAtSec,
-    )
-    .run();
+    );
+  return { id, statement };
+}
+
+export async function recordSecurityEvent(
+  db: D1Database,
+  input: RecordSecurityEventInput,
+): Promise<string> {
+  const { id, statement } = buildSecurityEventStatement(db, input);
+  await statement.run();
   return id;
 }
 

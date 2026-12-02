@@ -4,6 +4,7 @@ import type {
   RiskClassification,
   RiskSignalContribution,
 } from '../../shared/types/risk';
+import { getRiskWindowStub } from '../do/keys';
 import type { RiskWindowSnapshot } from '../do/RiskWindowDO';
 import type { Env } from '../env';
 
@@ -44,11 +45,13 @@ export async function assessAccessRisk(
   let dependencyFailed = false;
 
   try {
-    // Separate DO namespace ("risk:...") from replay nonces
-    const riskDoId = env.RISK_WINDOW.idFromName(
-      `risk:${input.orgId}:${input.employeeId}`,
+    // Separate DO namespace ("risk:...") from replay nonces and rate-limit counters
+    const riskStub = getRiskWindowStub(
+      env,
+      'risk',
+      input.orgId,
+      input.employeeId,
     );
-    const riskStub = env.RISK_WINDOW.get(riskDoId);
     if (input.attemptEventId) {
       const reserved = await riskStub.reserveRiskAttempt({
         eventId: input.attemptEventId,
