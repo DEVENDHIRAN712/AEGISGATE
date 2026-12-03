@@ -1,28 +1,57 @@
 import { useState } from 'react';
+import type { MembershipRole } from '../../../shared/types/auth';
 import type {
   EmployeeZoneAccessRecord,
   ZoneRecord,
 } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
+import {
+  formatCreateErrorMessage,
+  getAdminCapabilities,
+  validateZoneForm,
+  type ZoneFormDraft,
+} from '../../console/forms';
 import { formatEpochTimestamp } from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
+  CreateActionButton,
+  CreateWorkflowPanel,
   EmptyState,
   ErrorBanner,
+  FieldLabel,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatusBadge,
+  type FormFeedback,
 } from '../ui';
+
+const INITIAL_DRAFT: ZoneFormDraft = {
+  name: '',
+  facility: '',
+  sensitivityLevel: '2',
+};
 
 export function ZonesModule({
   client,
   orgId,
+  adminRole = 'read_only',
 }: {
   client: AegisApiClient;
   orgId: string;
+  adminRole?: MembershipRole;
 }) {
+  const capabilities = getAdminCapabilities(adminRole);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draft, setDraft] = useState<ZoneFormDraft>(INITIAL_DRAFT);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [formFeedback, setFormFeedback] = useState<FormFeedback | null>(null);
+  const [bannerFeedback, setBannerFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [submitting, setSubmitting] = useState(false);
 
   const zonesState = useAsyncResource<{
     organizationId: string;
@@ -45,6 +74,44 @@ export function ZonesModule({
 
   const selectedZone = zonesState.data?.zones.find((z) => z.id === activeZoneId);
 
+  async function handleCreateSubmit() {
+    setFormFeedback(null);
+    const validated = validateZoneForm(draft, adminRole);
+    if (!validated.ok) {
+      setFieldErrors(validated.fieldErrors);
+      setFormFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setFieldErrors({});
+    setSubmitting(true);
+    try {
+      const res = await client.createZone(validated.payload);
+      setDraft(INITIAL_DRAFT);
+      setCreateOpen(false);
+      setSelectedZoneId(res.zone.id);
+      setBannerFeedback({
+        kind: 'success',
+        title: `Facility zone created: ${res.zone.name}`,
+        detail: `${res.zone.facility} · Sensitivity L${res.zone.sensitivityLevel} (${res.zone.status}).`,
+      });
+      zonesState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setFormFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <ModuleToolbar
@@ -55,7 +122,104 @@ export function ZonesModule({
           zonesState.reload();
           if (activeZoneId) accessState.reload();
         }}
+        actions={
+          capabilities.canManageZones ? (
+            <CreateActionButton
+              label="Create Zone"
+              open={createOpen}
+              disabled={submitting}
+              onClick={() => {
+                setCreateOpen((prev) => !prev);
+                setFormFeedback(null);
+                setFieldErrors({});
+              }}
+            />
+          ) : undefined
+        }
       />
+
+      {bannerFeedback && (
+        <FormFeedbackBanner
+          feedback={bannerFeedback}
+          onDismiss={() => setBannerFeedback(null)}
+        />
+      )}
+
+      {createOpen && capabilities.canManageZones && (
+        <CreateWorkflowPanel
+          title="Create Facility Security Zone"
+          description="Register an organization-scoped physical zone via POST /api/zones."
+          submitLabel="Create Zone"
+          submitting={submitting}
+          feedback={formFeedback}
+          onCancel={() => {
+            setCreateOpen(false);
+            setFormFeedback(null);
+            setFieldErrors({});
+          }}
+          onSubmit={handleCreateSubmit}
+        >
+          <div className="grid gap-4 sm:grid-cols-3">
+            <FieldLabel label="Zone Name" required error={fieldErrors.name}>
+              <input
+                type="text"
+                value={draft.name}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, name: e.target.value }))
+                }
+                placeholder="Core Server Vault"
+                maxLength={100}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Facility / Building"
+              required
+              error={fieldErrors.facility}
+            >
+              <input
+                type="text"
+                value={draft.facility}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, facility: e.target.value }))
+                }
+                placeholder="HQ Building A — Floor 3"
+                maxLength={100}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Sensitivity Level"
+              required
+              hint={
+                capabilities.canCreateLevel5Zone
+                  ? 'Integer 1 (Low) through 5 (Maximum Security).'
+                  : 'Level 5 zones require security_admin or organization_owner.'
+              }
+              error={fieldErrors.sensitivityLevel}
+            >
+              <select
+                value={draft.sensitivityLevel}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, sensitivityLevel: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              >
+                <option value="1">L1 — General Facility</option>
+                <option value="2">L2 — Standard Operations</option>
+                <option value="3">L3 — Restricted Zone</option>
+                <option value="4">L4 — High Security</option>
+                <option
+                  value="5"
+                  disabled={!capabilities.canCreateLevel5Zone}
+                >
+                  L5 — Critical Vault (Admin/Owner Only)
+                </option>
+              </select>
+            </FieldLabel>
+          </div>
+        </CreateWorkflowPanel>
+      )}
 
       {zonesState.error ? (
         <ErrorBanner error={zonesState.error} onRetry={zonesState.reload} />

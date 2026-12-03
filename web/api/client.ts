@@ -7,10 +7,13 @@ import type { HealthResponse, ReadyResponse } from '../../shared/types/health';
 import type {
   LockAccessHistoryRecord,
   LockAdminActionRecord,
+  LockLiveStatus,
+  SmartLockRecord,
   SmartLockRegistryStatus,
   SmartLockWithStatus,
 } from '../../shared/types/locks';
 import type {
+  AllowedHoursWindow,
   PolicyDecisionResponse,
   PolicyDecisionResult,
   PolicyRecord,
@@ -18,6 +21,7 @@ import type {
 } from '../../shared/types/policy';
 import type {
   DevicePostureInspectResponse,
+  PostureCheckType,
   PostureEvaluationResponse,
 } from '../../shared/types/posture';
 import type {
@@ -65,6 +69,48 @@ export interface RolesListResponse {
   roles: RoleRecord[];
 }
 
+export interface CreateEmployeeInput {
+  email: string;
+  fullName: string;
+  department: string;
+  status?: EmployeeStatus;
+}
+
+export interface CreateZoneInput {
+  name: string;
+  facility: string;
+  sensitivityLevel: number;
+}
+
+export interface CreateRoleInput {
+  name: string;
+  description?: string;
+  priority?: number;
+  permissionIds?: string[];
+}
+
+export interface CreatePolicyInput {
+  name: string;
+  zoneId?: string | null;
+  requiredRoleId?: string | null;
+  requiredPermission?: string;
+  requireZoneAccessGrant?: boolean;
+  requiredPostureChecks?: PostureCheckType[];
+  allowedHours?: AllowedHoursWindow | null;
+  maxRiskScore?: number;
+  priority?: number;
+  effectiveFrom?: number | null;
+  expiresAt?: number | null;
+}
+
+export interface RegisterLockInput {
+  zoneId: string;
+  name: string;
+  description?: string;
+  relockTtlSec?: number;
+  offlineMode?: boolean;
+}
+
 function buildQuery(params: Record<string, string | number | undefined>): string {
   const qs = new URLSearchParams();
   for (const [key, val] of Object.entries(params)) {
@@ -98,8 +144,14 @@ export class AegisApiClient {
 
   private async requestJson<T>(
     path: string,
-    options: { orgId?: string | null; allowDegraded503?: boolean } = {},
+    options: {
+      method?: 'GET' | 'POST';
+      body?: unknown;
+      orgId?: string | null;
+      allowDegraded503?: boolean;
+    } = {},
   ): Promise<T> {
+    const method = options.method ?? 'GET';
     const headers = new Headers();
     headers.set('Accept', 'application/json');
 
@@ -110,10 +162,15 @@ export class AegisApiClient {
     }
 
     const requestInit: Record<string, unknown> = {
-      method: 'GET',
+      method,
       credentials: 'same-origin',
       headers,
     };
+
+    if (options.body !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      requestInit.body = JSON.stringify(options.body);
+    }
 
     const res = await this.fetcher(
       `${this.baseUrl}${path}`,
@@ -200,8 +257,24 @@ export class AegisApiClient {
     );
   }
 
+  createEmployee(
+    input: CreateEmployeeInput,
+  ): Promise<{ employee: EmployeeRecord }> {
+    return this.requestJson('/api/employees', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
   listZones(): Promise<{ organizationId: string; zones: ZoneRecord[] }> {
     return this.requestJson('/api/zones');
+  }
+
+  createZone(input: CreateZoneInput): Promise<{ zone: ZoneRecord }> {
+    return this.requestJson('/api/zones', {
+      method: 'POST',
+      body: input,
+    });
   }
 
   listZoneAccess(
@@ -214,6 +287,13 @@ export class AegisApiClient {
 
   listRoles(): Promise<RolesListResponse> {
     return this.requestJson('/api/roles');
+  }
+
+  createRole(input: CreateRoleInput): Promise<{ role: RoleRecord }> {
+    return this.requestJson('/api/roles', {
+      method: 'POST',
+      body: input,
+    });
   }
 
   listPermissions(): Promise<{ permissions: PermissionRecord[] }> {
@@ -229,6 +309,13 @@ export class AegisApiClient {
       status: filters?.status,
     });
     return this.requestJson(`/api/policies${q}`);
+  }
+
+  createPolicy(input: CreatePolicyInput): Promise<{ policy: PolicyRecord }> {
+    return this.requestJson('/api/policies', {
+      method: 'POST',
+      body: input,
+    });
   }
 
   listDecisions(filters?: {
@@ -280,6 +367,15 @@ export class AegisApiClient {
       status: filters?.status,
     });
     return this.requestJson(`/api/locks${q}`);
+  }
+
+  registerLock(
+    input: RegisterLockInput,
+  ): Promise<{ door: SmartLockRecord; liveStatus: LockLiveStatus }> {
+    return this.requestJson('/api/locks', {
+      method: 'POST',
+      body: input,
+    });
   }
 
   listLockHistory(filters?: {

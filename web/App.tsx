@@ -157,6 +157,7 @@ function ActiveModuleView({
           key={`employees:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'zones':
@@ -165,6 +166,7 @@ function ActiveModuleView({
           key={`zones:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'roles':
@@ -173,6 +175,7 @@ function ActiveModuleView({
           key={`roles:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'policies':
@@ -181,6 +184,7 @@ function ActiveModuleView({
           key={`policies:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'devices':
@@ -197,6 +201,7 @@ function ActiveModuleView({
           key={`locks:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'risk':

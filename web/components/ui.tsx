@@ -215,12 +215,14 @@ export function ModuleToolbar({
   loading,
   onRefresh,
   filters,
+  actions,
 }: {
   title: string;
   subtitle: string;
   loading: boolean;
   onRefresh: () => void;
   filters?: ReactNode;
+  actions?: ReactNode;
 }) {
   return (
     <div className="flex flex-wrap items-end justify-between gap-4">
@@ -240,7 +242,166 @@ export function ModuleToolbar({
         >
           {loading ? 'Refreshing...' : 'Refresh'}
         </button>
+        {actions}
       </div>
     </div>
+  );
+}
+
+export interface FormFeedback {
+  kind: 'success' | 'error' | 'warning';
+  title: string;
+  detail?: string;
+}
+
+export function FormFeedbackBanner({
+  feedback,
+  onDismiss,
+}: {
+  feedback: FormFeedback;
+  onDismiss?: () => void;
+}) {
+  const palette: Record<FormFeedback['kind'], string> = {
+    success: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+    warning: 'border-amber-200 bg-amber-50 text-amber-900',
+    error: 'border-rose-200 bg-rose-50 text-rose-900',
+  };
+
+  return (
+    <div
+      role={feedback.kind === 'error' ? 'alert' : 'status'}
+      className={`flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-sm ${palette[feedback.kind]}`}
+    >
+      <div>
+        <p className="font-medium">{feedback.title}</p>
+        {feedback.detail && (
+          <p className="mt-0.5 text-xs opacity-90">{feedback.detail}</p>
+        )}
+      </div>
+      {onDismiss && (
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="rounded border border-current/20 bg-white/60 px-2 py-0.5 text-xs font-medium hover:bg-white"
+        >
+          Dismiss
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function CreateActionButton({
+  label,
+  open,
+  disabled,
+  onClick,
+}: {
+  label: string;
+  open: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-50 ${
+        open
+          ? 'border border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200'
+          : 'bg-slate-900 text-white hover:bg-slate-800'
+      }`}
+    >
+      {open ? 'Close Form' : label}
+    </button>
+  );
+}
+
+export function FieldLabel({
+  label,
+  required,
+  hint,
+  error,
+  children,
+}: {
+  label: string;
+  required?: boolean;
+  hint?: string;
+  error?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block space-y-1">
+      <span className="flex items-center justify-between text-xs font-medium text-slate-700">
+        <span>
+          {label}
+          {required && <span className="ml-0.5 text-rose-600">*</span>}
+        </span>
+      </span>
+      {children}
+      {error ? (
+        <span className="block text-[11px] font-medium text-rose-700">
+          {error}
+        </span>
+      ) : (
+        hint && <span className="block text-[11px] text-slate-500">{hint}</span>
+      )}
+    </label>
+  );
+}
+
+export function CreateWorkflowPanel({
+  title,
+  description,
+  submitLabel,
+  submitting,
+  feedback,
+  onCancel,
+  onSubmit,
+  children,
+}: {
+  title: string;
+  description: string;
+  submitLabel: string;
+  submitting: boolean;
+  feedback: FormFeedback | null;
+  onCancel: () => void;
+  onSubmit: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Panel title={title} description={description}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!submitting) {
+            onSubmit();
+          }
+        }}
+        noValidate
+        className="space-y-4"
+      >
+        {feedback && <FormFeedbackBanner feedback={feedback} />}
+        {children}
+        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 pt-4">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={submitting}
+            className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {submitting ? 'Submitting...' : submitLabel}
+          </button>
+        </div>
+      </form>
+    </Panel>
   );
 }

@@ -1,23 +1,54 @@
+import { useState } from 'react';
+import type { MembershipRole } from '../../../shared/types/auth';
 import type { PermissionRecord } from '../../../shared/types/rbac';
 import type { AegisApiClient, RolesListResponse } from '../../api/client';
+import {
+  formatCreateErrorMessage,
+  getAdminCapabilities,
+  PRIVILEGED_OPERATIONAL_PERMISSIONS,
+  validateRoleForm,
+  type RoleFormDraft,
+} from '../../console/forms';
 import { formatRoleLabel } from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
+  CreateActionButton,
+  CreateWorkflowPanel,
   EmptyState,
   ErrorBanner,
+  FieldLabel,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatusBadge,
+  type FormFeedback,
 } from '../ui';
+
+const INITIAL_DRAFT: RoleFormDraft = {
+  name: '',
+  description: '',
+  priority: '100',
+  permissionIds: [],
+};
 
 export function RolesModule({
   client,
   orgId,
+  adminRole = 'read_only',
 }: {
   client: AegisApiClient;
   orgId: string;
+  adminRole?: MembershipRole;
 }) {
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draft, setDraft] = useState<RoleFormDraft>(INITIAL_DRAFT);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [formFeedback, setFormFeedback] = useState<FormFeedback | null>(null);
+  const [bannerFeedback, setBannerFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [submitting, setSubmitting] = useState(false);
   const { data, loading, error, reload } = useAsyncResource<{
     rolesData: RolesListResponse;
     permissions: PermissionRecord[];
@@ -32,10 +63,62 @@ export function RolesModule({
     };
   }, [client, orgId]);
 
+  const effectiveRole = data?.rolesData.adminContext.role ?? adminRole;
+  const capabilities = getAdminCapabilities(effectiveRole);
+
   const operationalPerms =
     data?.permissions.filter((p) => p.scope === 'operational') ?? [];
   const adminPerms =
     data?.permissions.filter((p) => p.scope === 'administrative') ?? [];
+
+  function togglePermission(permId: string) {
+    setDraft((d) => {
+      const exists = d.permissionIds.includes(permId);
+      return {
+        ...d,
+        permissionIds: exists
+          ? d.permissionIds.filter((id) => id !== permId)
+          : [...d.permissionIds, permId],
+      };
+    });
+  }
+
+  async function handleCreateSubmit() {
+    setFormFeedback(null);
+    const validated = validateRoleForm(draft, operationalPerms, effectiveRole);
+    if (!validated.ok) {
+      setFieldErrors(validated.fieldErrors);
+      setFormFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setFieldErrors({});
+    setSubmitting(true);
+    try {
+      const res = await client.createRole(validated.payload);
+      setDraft(INITIAL_DRAFT);
+      setCreateOpen(false);
+      setBannerFeedback({
+        kind: 'success',
+        title: `Operational role created: ${res.role.name}`,
+        detail: `Priority ${res.role.priority} with ${res.role.permissions.length} assigned operational permission(s).`,
+      });
+      reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setFormFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -44,7 +127,160 @@ export function RolesModule({
         subtitle="Administrative role authority and organization operational RBAC roles"
         loading={loading}
         onRefresh={reload}
+        actions={
+          capabilities.canManageRoles ? (
+            <CreateActionButton
+              label="Create Role"
+              open={createOpen}
+              disabled={submitting || !data}
+              onClick={() => {
+                setCreateOpen((prev) => !prev);
+                setFormFeedback(null);
+                setFieldErrors({});
+              }}
+            />
+          ) : undefined
+        }
       />
+
+      {bannerFeedback && (
+        <FormFeedbackBanner
+          feedback={bannerFeedback}
+          onDismiss={() => setBannerFeedback(null)}
+        />
+      )}
+
+      {createOpen && capabilities.canManageRoles && data && (
+        <CreateWorkflowPanel
+          title="Create Operational Role"
+          description="Define a custom workforce role using the operational permissions catalog via POST /api/roles."
+          submitLabel="Create Role"
+          submitting={submitting}
+          feedback={formFeedback}
+          onCancel={() => {
+            setCreateOpen(false);
+            setFormFeedback(null);
+            setFieldErrors({});
+          }}
+          onSubmit={handleCreateSubmit}
+        >
+          <div className="grid gap-4 sm:grid-cols-3">
+            <FieldLabel
+              label="Role Name"
+              required
+              hint="Uppercase letters, digits, underscores (e.g. DATA_CENTER_TECH)"
+              error={fieldErrors.name}
+            >
+              <input
+                type="text"
+                value={draft.name}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    name: e.target.value.toUpperCase(),
+                  }))
+                }
+                placeholder="DATA_CENTER_TECH"
+                maxLength={64}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Priority"
+              required
+              hint={
+                capabilities.canAssignPrivilegedRoles
+                  ? '1-1000 (lower number = higher precedence).'
+                  : 'security_admin requires priority >= 20; < 20 requires organization_owner.'
+              }
+              error={fieldErrors.priority ?? fieldErrors.authority}
+            >
+              <input
+                type="number"
+                min={capabilities.canAssignPrivilegedRoles ? 1 : 20}
+                max={1000}
+                value={draft.priority}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, priority: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Description"
+              hint="Optional summary (max 200 chars)"
+              error={fieldErrors.description}
+            >
+              <input
+                type="text"
+                value={draft.description}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, description: e.target.value }))
+                }
+                placeholder="Physical access for server racks"
+                maxLength={200}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-medium text-slate-700">
+                Operational Permissions ({draft.permissionIds.length} selected)
+              </p>
+              {fieldErrors.permissionIds && (
+                <p className="text-[11px] font-medium text-rose-700">
+                  {fieldErrors.permissionIds}
+                </p>
+              )}
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {operationalPerms.map((perm) => {
+                const isPriv =
+                  perm.isPrivileged ||
+                  PRIVILEGED_OPERATIONAL_PERMISSIONS.has(perm.resourceAction);
+                const disabledByRole =
+                  isPriv && !capabilities.canAssignPrivilegedRoles;
+                const checked = draft.permissionIds.includes(perm.id);
+                return (
+                  <label
+                    key={perm.id}
+                    className={`flex items-start gap-2.5 rounded-md border p-2.5 text-xs ${
+                      disabledByRole
+                        ? 'cursor-not-allowed border-slate-200 bg-slate-50 opacity-60'
+                        : checked
+                          ? 'cursor-pointer border-slate-900 bg-slate-50'
+                          : 'cursor-pointer border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabledByRole}
+                      onChange={() => togglePermission(perm.id)}
+                      className="mt-0.5 rounded border-slate-300"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-medium text-slate-900">
+                          {perm.resourceAction}
+                        </span>
+                        {isPriv && (
+                          <StatusBadge label="Owner Only" tone="warning" />
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-slate-500">
+                        {perm.description}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        </CreateWorkflowPanel>
+      )}
 
       {error ? (
         <ErrorBanner error={error} onRetry={reload} />

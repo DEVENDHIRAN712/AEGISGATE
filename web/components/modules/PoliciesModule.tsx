@@ -1,20 +1,58 @@
 import { useState } from 'react';
+import type { MembershipRole } from '../../../shared/types/auth';
 import type {
   PolicyDecisionResponse,
   PolicyRecord,
   PolicyStatus,
 } from '../../../shared/types/policy';
+import type { PostureCheckType } from '../../../shared/types/posture';
+import type {
+  PermissionRecord,
+  RoleRecord,
+  ZoneRecord,
+} from '../../../shared/types/rbac';
 import { ApiError, type AegisApiClient } from '../../api/client';
+import {
+  formatCreateErrorMessage,
+  getAdminCapabilities,
+  POLICY_POSTURE_CHECKS,
+  PRIVILEGED_OPERATIONAL_PERMISSIONS,
+  UTC_DAYS_OPTIONS,
+  validatePolicyForm,
+  type PolicyFormDraft,
+} from '../../console/forms';
 import { formatEpochTimestamp } from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
+  CreateActionButton,
+  CreateWorkflowPanel,
   EmptyState,
   ErrorBanner,
+  FieldLabel,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatusBadge,
+  type FormFeedback,
 } from '../ui';
+
+const INITIAL_DRAFT: PolicyFormDraft = {
+  name: '',
+  zoneId: '',
+  requiredRoleId: '',
+  requiredPermission: 'zone:enter',
+  requireZoneAccessGrant: true,
+  requiredPostureChecks: POLICY_POSTURE_CHECKS.map((c) => c.id),
+  enableAllowedHours: false,
+  daysUtc: [1, 2, 3, 4, 5],
+  startHourUtc: '8',
+  endHourUtc: '18',
+  maxRiskScore: '59',
+  priority: '100',
+  effectiveFromIso: '',
+  expiresAtIso: '',
+};
 
 function formatHoursWindow(policy: PolicyRecord): string {
   if (!policy.allowedHours) return '24/7 UTC';
@@ -25,12 +63,23 @@ function formatHoursWindow(policy: PolicyRecord): string {
 export function PoliciesModule({
   client,
   orgId,
+  adminRole = 'read_only',
 }: {
   client: AegisApiClient;
   orgId: string;
+  adminRole?: MembershipRole;
 }) {
+  const capabilities = getAdminCapabilities(adminRole);
   const [statusFilter, setStatusFilter] = useState<'all' | PolicyStatus>('all');
   const [tab, setTab] = useState<'policies' | 'decisions'>('policies');
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draft, setDraft] = useState<PolicyFormDraft>(INITIAL_DRAFT);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [formFeedback, setFormFeedback] = useState<FormFeedback | null>(null);
+  const [bannerFeedback, setBannerFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [submitting, setSubmitting] = useState(false);
 
   const policiesState = useAsyncResource<{
     organizationId: string;
@@ -51,6 +100,95 @@ export function PoliciesModule({
     [client, orgId, tab],
   );
 
+  const catalogState = useAsyncResource<{
+    zones: ZoneRecord[];
+    roles: RoleRecord[];
+    operationalPerms: PermissionRecord[];
+  } | null>(
+    async () => {
+      if (!capabilities.canManagePolicies) return null;
+      const [zonesRes, rolesRes, permsRes] = await Promise.all([
+        client.listZones(),
+        client.listRoles(),
+        client.listPermissions(),
+      ]);
+      return {
+        zones: zonesRes.zones,
+        roles: rolesRes.roles,
+        operationalPerms: permsRes.permissions.filter(
+          (p) => p.scope === 'operational',
+        ),
+      };
+    },
+    [client, orgId, capabilities.canManagePolicies],
+  );
+
+  const zones = catalogState.data?.zones ?? [];
+  const roles = catalogState.data?.roles ?? [];
+  const operationalPerms = catalogState.data?.operationalPerms ?? [];
+
+  function togglePostureCheck(check: PostureCheckType) {
+    setDraft((d) => {
+      const exists = d.requiredPostureChecks.includes(check);
+      return {
+        ...d,
+        requiredPostureChecks: exists
+          ? d.requiredPostureChecks.filter((c) => c !== check)
+          : [...d.requiredPostureChecks, check],
+      };
+    });
+  }
+
+  function toggleUtcDay(day: number) {
+    setDraft((d) => {
+      const exists = d.daysUtc.includes(day);
+      return {
+        ...d,
+        daysUtc: exists
+          ? d.daysUtc.filter((v) => v !== day)
+          : [...d.daysUtc, day],
+      };
+    });
+  }
+
+  async function handleCreateSubmit() {
+    setFormFeedback(null);
+    const validated = validatePolicyForm(draft, zones, adminRole);
+    if (!validated.ok) {
+      setFieldErrors(validated.fieldErrors);
+      setFormFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setFieldErrors({});
+    setSubmitting(true);
+    try {
+      const res = await client.createPolicy(validated.payload);
+      setDraft(INITIAL_DRAFT);
+      setCreateOpen(false);
+      setTab('policies');
+      setBannerFeedback({
+        kind: 'success',
+        title: `Policy created: ${res.policy.name} (v${res.policy.version})`,
+        detail: `Priority ${res.policy.priority} · Action ${res.policy.requiredPermission} · Max Risk ${res.policy.maxRiskScore}/100.`,
+      });
+      policiesState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setFormFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   const isLoading =
     tab === 'policies' ? policiesState.loading : decisionsState.loading;
 
@@ -63,7 +201,23 @@ export function PoliciesModule({
         onRefresh={() => {
           policiesState.reload();
           if (tab === 'decisions') decisionsState.reload();
+          if (capabilities.canManagePolicies) catalogState.reload();
         }}
+        actions={
+          capabilities.canManagePolicies ? (
+            <CreateActionButton
+              label="Create Policy"
+              open={createOpen}
+              disabled={submitting}
+              onClick={() => {
+                setCreateOpen((prev) => !prev);
+                setTab('policies');
+                setFormFeedback(null);
+                setFieldErrors({});
+              }}
+            />
+          ) : undefined
+        }
         filters={
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 text-xs">
@@ -107,6 +261,330 @@ export function PoliciesModule({
           </div>
         }
       />
+
+      {bannerFeedback && (
+        <FormFeedbackBanner
+          feedback={bannerFeedback}
+          onDismiss={() => setBannerFeedback(null)}
+        />
+      )}
+
+      {createOpen && capabilities.canManagePolicies && (
+        <CreateWorkflowPanel
+          title="Create Zero Trust Policy"
+          description="Publish an organization-scoped PDP policy version via POST /api/policies."
+          submitLabel="Create Policy"
+          submitting={submitting}
+          feedback={formFeedback}
+          onCancel={() => {
+            setCreateOpen(false);
+            setFormFeedback(null);
+            setFieldErrors({});
+          }}
+          onSubmit={handleCreateSubmit}
+        >
+          {Boolean(catalogState.error) && (
+            <ErrorBanner
+              error={catalogState.error}
+              onRetry={catalogState.reload}
+            />
+          )}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <FieldLabel label="Policy Name" required error={fieldErrors.name}>
+              <input
+                type="text"
+                value={draft.name}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, name: e.target.value }))
+                }
+                placeholder="Vault Daytime Entry Policy"
+                maxLength={100}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+
+            <FieldLabel
+              label="Target Zone"
+              hint="Leave unselected for an organization-wide baseline policy."
+              error={fieldErrors.authority}
+            >
+              <select
+                value={draft.zoneId}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, zoneId: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              >
+                <option value="">Organization Default (All Zones)</option>
+                {zones.map((z) => (
+                  <option key={z.id} value={z.id}>
+                    {z.name} ({z.facility} · L{z.sensitivityLevel})
+                  </option>
+                ))}
+              </select>
+            </FieldLabel>
+
+            <FieldLabel
+              label="Required Operational Role"
+              hint="Optional role requirement on subject employee."
+            >
+              <select
+                value={draft.requiredRoleId}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, requiredRoleId: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              >
+                <option value="">Any Active Role</option>
+                {roles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} (Priority {r.priority})
+                  </option>
+                ))}
+              </select>
+            </FieldLabel>
+
+            <FieldLabel
+              label="Required Permission"
+              required
+              error={fieldErrors.requiredPermission}
+            >
+              <select
+                value={draft.requiredPermission}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    requiredPermission: e.target.value,
+                  }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              >
+                {operationalPerms.length === 0 ? (
+                  <option value="zone:enter">zone:enter</option>
+                ) : (
+                  operationalPerms.map((p) => {
+                    const isPriv =
+                      p.isPrivileged ||
+                      PRIVILEGED_OPERATIONAL_PERMISSIONS.has(p.resourceAction);
+                    return (
+                      <option
+                        key={p.id}
+                        value={p.resourceAction}
+                        disabled={
+                          isPriv && !capabilities.canManagePrivilegedPolicies
+                        }
+                      >
+                        {p.resourceAction}
+                        {isPriv ? ' (Owner Only)' : ''}
+                      </option>
+                    );
+                  })
+                )}
+              </select>
+            </FieldLabel>
+
+            <FieldLabel
+              label="Max Risk Score (0-100)"
+              required
+              error={fieldErrors.maxRiskScore}
+            >
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={draft.maxRiskScore}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, maxRiskScore: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+
+            <FieldLabel
+              label="Priority (1-1000)"
+              required
+              hint={
+                capabilities.canManagePrivilegedPolicies
+                  ? 'Lower number takes higher precedence.'
+                  : 'Priority < 20 requires organization_owner.'
+              }
+              error={fieldErrors.priority}
+            >
+              <input
+                type="number"
+                min={capabilities.canManagePrivilegedPolicies ? 1 : 20}
+                max={1000}
+                value={draft.priority}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, priority: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+
+            <FieldLabel
+              label="Effective From (Optional)"
+              hint="Converted to UTC epoch seconds."
+              error={fieldErrors.effectiveFrom}
+            >
+              <input
+                type="datetime-local"
+                value={draft.effectiveFromIso}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, effectiveFromIso: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+
+            <FieldLabel
+              label="Expires At (Optional)"
+              hint="Must be later than Effective From."
+              error={fieldErrors.expiresAt}
+            >
+              <input
+                type="datetime-local"
+                value={draft.expiresAtIso}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, expiresAtIso: e.target.value }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+
+            <div className="flex items-end pb-1">
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={draft.requireZoneAccessGrant}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      requireZoneAccessGrant: e.target.checked,
+                    }))
+                  }
+                  className="rounded border-slate-300"
+                />
+                Require explicit employee zone access grant
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-100 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-medium text-slate-700">
+                Required Device Posture Checks (at least 1)
+              </p>
+              {fieldErrors.requiredPostureChecks && (
+                <p className="text-[11px] font-medium text-rose-700">
+                  {fieldErrors.requiredPostureChecks}
+                </p>
+              )}
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {POLICY_POSTURE_CHECKS.map((check) => {
+                const checked = draft.requiredPostureChecks.includes(check.id);
+                return (
+                  <label
+                    key={check.id}
+                    className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs ${
+                      checked
+                        ? 'border-slate-900 bg-slate-50 font-medium text-slate-900'
+                        : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => togglePostureCheck(check.id)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>{check.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-3 border-t border-slate-100 pt-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={draft.enableAllowedHours}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    enableAllowedHours: e.target.checked,
+                  }))
+                }
+                className="rounded border-slate-300"
+              />
+              Restrict entry to specific UTC hours and days
+            </label>
+
+            {draft.enableAllowedHours && (
+              <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {UTC_DAYS_OPTIONS.map((day) => {
+                    const active = draft.daysUtc.includes(day.value);
+                    return (
+                      <button
+                        key={day.value}
+                        type="button"
+                        onClick={() => toggleUtcDay(day.value)}
+                        className={`rounded border px-2.5 py-1 text-xs font-medium ${
+                          active
+                            ? 'border-slate-900 bg-slate-900 text-white'
+                            : 'border-slate-300 bg-white text-slate-700'
+                        }`}
+                      >
+                        {day.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <FieldLabel label="Start Hour UTC (0-23)">
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={draft.startHourUtc}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          startHourUtc: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900"
+                    />
+                  </FieldLabel>
+                  <FieldLabel label="End Hour UTC (1-24)">
+                    <input
+                      type="number"
+                      min={1}
+                      max={24}
+                      value={draft.endHourUtc}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          endHourUtc: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900"
+                    />
+                  </FieldLabel>
+                </div>
+                {fieldErrors.allowedHours && (
+                  <p className="text-[11px] font-medium text-rose-700">
+                    {fieldErrors.allowedHours}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </CreateWorkflowPanel>
+      )}
 
       {tab === 'policies' ? (
         policiesState.error ? (

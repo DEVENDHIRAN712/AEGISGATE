@@ -1,33 +1,63 @@
 import { useMemo, useState } from 'react';
+import type { MembershipRole } from '../../../shared/types/auth';
 import type {
   EmployeeDetailResponse,
   EmployeeRecord,
   EmployeeStatus,
 } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
+import {
+  formatCreateErrorMessage,
+  getAdminCapabilities,
+  validateEmployeeForm,
+  type EmployeeFormDraft,
+} from '../../console/forms';
 import { formatEpochTimestamp } from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
+  CreateActionButton,
+  CreateWorkflowPanel,
   EmptyState,
   ErrorBanner,
+  FieldLabel,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatusBadge,
+  type FormFeedback,
 } from '../ui';
+
+const INITIAL_DRAFT: EmployeeFormDraft = {
+  email: '',
+  fullName: '',
+  department: '',
+  status: 'active',
+};
 
 export function EmployeesModule({
   client,
   orgId,
+  adminRole = 'read_only',
 }: {
   client: AegisApiClient;
   orgId: string;
+  adminRole?: MembershipRole;
 }) {
+  const capabilities = getAdminCapabilities(adminRole);
   const [statusFilter, setStatusFilter] = useState<'all' | EmployeeStatus>(
     'all',
   );
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draft, setDraft] = useState<EmployeeFormDraft>(INITIAL_DRAFT);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [formFeedback, setFormFeedback] = useState<FormFeedback | null>(null);
+  const [bannerFeedback, setBannerFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [submitting, setSubmitting] = useState(false);
 
   const listState = useAsyncResource<{
     organizationId: string;
@@ -57,6 +87,44 @@ export function EmployeesModule({
     );
   }, [listState.data, search]);
 
+  async function handleCreateSubmit() {
+    setFormFeedback(null);
+    const validated = validateEmployeeForm(draft);
+    if (!validated.ok) {
+      setFieldErrors(validated.fieldErrors);
+      setFormFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setFieldErrors({});
+    setSubmitting(true);
+    try {
+      const res = await client.createEmployee(validated.payload);
+      setDraft(INITIAL_DRAFT);
+      setCreateOpen(false);
+      setSelectedId(res.employee.id);
+      setBannerFeedback({
+        kind: 'success',
+        title: `Employee created: ${res.employee.fullName}`,
+        detail: `${res.employee.email} added to ${res.employee.department} (${res.employee.status}).`,
+      });
+      listState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setFormFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <ModuleToolbar
@@ -67,6 +135,20 @@ export function EmployeesModule({
           listState.reload();
           if (selectedId) detailState.reload();
         }}
+        actions={
+          capabilities.canManageEmployees ? (
+            <CreateActionButton
+              label="Add Employee"
+              open={createOpen}
+              disabled={submitting}
+              onClick={() => {
+                setCreateOpen((prev) => !prev);
+                setFormFeedback(null);
+                setFieldErrors({});
+              }}
+            />
+          ) : undefined
+        }
         filters={
           <>
             <input
@@ -93,6 +175,95 @@ export function EmployeesModule({
           </>
         }
       />
+
+      {bannerFeedback && (
+        <FormFeedbackBanner
+          feedback={bannerFeedback}
+          onDismiss={() => setBannerFeedback(null)}
+        />
+      )}
+
+      {createOpen && capabilities.canManageEmployees && (
+        <CreateWorkflowPanel
+          title="Register Employee"
+          description="Create an organization-scoped workforce record in D1 via POST /api/employees."
+          submitLabel="Create Employee"
+          submitting={submitting}
+          feedback={formFeedback}
+          onCancel={() => {
+            setCreateOpen(false);
+            setFormFeedback(null);
+            setFieldErrors({});
+          }}
+          onSubmit={handleCreateSubmit}
+        >
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FieldLabel
+              label="Full Name"
+              required
+              error={fieldErrors.fullName}
+            >
+              <input
+                type="text"
+                value={draft.fullName}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, fullName: e.target.value }))
+                }
+                placeholder="Ada Lovelace"
+                maxLength={120}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Corporate Email"
+              required
+              error={fieldErrors.email}
+            >
+              <input
+                type="email"
+                value={draft.email}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, email: e.target.value }))
+                }
+                placeholder="ada.lovelace@example.com"
+                maxLength={160}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel
+              label="Department"
+              required
+              error={fieldErrors.department}
+            >
+              <input
+                type="text"
+                value={draft.department}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, department: e.target.value }))
+                }
+                placeholder="Security Engineering"
+                maxLength={80}
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              />
+            </FieldLabel>
+            <FieldLabel label="Initial Status" error={fieldErrors.status}>
+              <select
+                value={draft.status}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    status: e.target.value as EmployeeStatus,
+                  }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+              >
+                <option value="active">Active</option>
+                <option value="suspended">Suspended</option>
+              </select>
+            </FieldLabel>
+          </div>
+        </CreateWorkflowPanel>
+      )}
 
       {listState.error ? (
         <ErrorBanner error={listState.error} onRetry={listState.reload} />
