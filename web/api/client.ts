@@ -1,0 +1,341 @@
+import type { AuthErrorResponse, AuthMeResponse } from '../../shared/types/auth';
+import type {
+  DeviceRecord,
+  DeviceTrustStatus,
+} from '../../shared/types/devices';
+import type { HealthResponse, ReadyResponse } from '../../shared/types/health';
+import type {
+  LockAccessHistoryRecord,
+  LockAdminActionRecord,
+  SmartLockRegistryStatus,
+  SmartLockWithStatus,
+} from '../../shared/types/locks';
+import type {
+  PolicyDecisionResponse,
+  PolicyDecisionResult,
+  PolicyRecord,
+  PolicyStatus,
+} from '../../shared/types/policy';
+import type {
+  DevicePostureInspectResponse,
+  PostureEvaluationResponse,
+} from '../../shared/types/posture';
+import type {
+  AdminPermission,
+  EmployeeDetailResponse,
+  EmployeeRecord,
+  EmployeeStatus,
+  EmployeeZoneAccessRecord,
+  PermissionRecord,
+  RoleRecord,
+  ZoneRecord,
+} from '../../shared/types/rbac';
+import type {
+  RiskAssessmentRecord,
+  RiskClassification,
+  RiskSummaryResponse,
+} from '../../shared/types/risk';
+import type { SecurityEventRecord } from '../../shared/types/security';
+import type { MembershipRole } from '../../shared/types/auth';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface ApiClientOptions {
+  orgId?: string | null;
+  fetcher?: typeof globalThis.fetch;
+  baseUrl?: string;
+}
+
+export interface RolesListResponse {
+  organizationId: string;
+  adminContext: {
+    role: MembershipRole;
+    permissions: AdminPermission[];
+  };
+  roles: RoleRecord[];
+}
+
+function buildQuery(params: Record<string, string | number | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    if (val !== undefined && String(val).trim() !== '') {
+      qs.set(key, String(val).trim());
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
+export class AegisApiClient {
+  private orgId: string | null;
+  private readonly fetcher: typeof globalThis.fetch;
+  private readonly baseUrl: string;
+
+  constructor(options: ApiClientOptions = {}) {
+    this.orgId = options.orgId?.trim() || null;
+    this.fetcher =
+      options.fetcher ?? ((input, init) => globalThis.fetch(input, init));
+    this.baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
+  }
+
+  getOrganizationId(): string | null {
+    return this.orgId;
+  }
+
+  setOrganizationId(orgId: string | null): void {
+    this.orgId = orgId?.trim() || null;
+  }
+
+  private async requestJson<T>(
+    path: string,
+    options: { orgId?: string | null; allowDegraded503?: boolean } = {},
+  ): Promise<T> {
+    const headers = new Headers();
+    headers.set('Accept', 'application/json');
+
+    const effectiveOrgId =
+      options.orgId !== undefined ? options.orgId?.trim() || null : this.orgId;
+    if (effectiveOrgId) {
+      headers.set('X-Org-Id', effectiveOrgId);
+    }
+
+    const requestInit: Record<string, unknown> = {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+    };
+
+    const res = await this.fetcher(
+      `${this.baseUrl}${path}`,
+      requestInit as Parameters<typeof globalThis.fetch>[1],
+    );
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (
+      options.allowDegraded503 &&
+      res.status === 503 &&
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      'checks' in parsed
+    ) {
+      return parsed as T;
+    }
+
+    if (!res.ok) {
+      const errBody =
+        parsed !== null && typeof parsed === 'object'
+          ? (parsed as Partial<AuthErrorResponse>)
+          : null;
+      const code =
+        typeof errBody?.code === 'string' && errBody.code
+          ? errBody.code
+          : `http_${res.status}`;
+      const message =
+        typeof errBody?.error === 'string' && errBody.error
+          ? errBody.error
+          : `Request failed with status ${res.status}`;
+      throw new ApiError(res.status, code, message);
+    }
+
+    if (parsed === null) {
+      throw new ApiError(
+        res.status,
+        'invalid_response',
+        'Expected JSON response from backend',
+      );
+    }
+
+    return parsed as T;
+  }
+
+  getAuthMe(overrideOrgId?: string | null): Promise<AuthMeResponse> {
+    return this.requestJson<AuthMeResponse>('/api/auth/me', {
+      orgId: overrideOrgId,
+    });
+  }
+
+  getHealth(): Promise<HealthResponse> {
+    return this.requestJson<HealthResponse>('/api/health');
+  }
+
+  getReady(): Promise<ReadyResponse> {
+    return this.requestJson<ReadyResponse>('/api/ready', {
+      allowDegraded503: true,
+    });
+  }
+
+  listEmployees(filters?: {
+    status?: EmployeeStatus;
+    department?: string;
+  }): Promise<{ organizationId: string; employees: EmployeeRecord[] }> {
+    const q = buildQuery({
+      status: filters?.status,
+      department: filters?.department,
+    });
+    return this.requestJson(`/api/employees${q}`);
+  }
+
+  getEmployeeDetail(employeeId: string): Promise<EmployeeDetailResponse> {
+    return this.requestJson(
+      `/api/employees/${encodeURIComponent(employeeId)}`,
+    );
+  }
+
+  listZones(): Promise<{ organizationId: string; zones: ZoneRecord[] }> {
+    return this.requestJson('/api/zones');
+  }
+
+  listZoneAccess(
+    zoneId: string,
+  ): Promise<{ zoneId: string; assignments: EmployeeZoneAccessRecord[] }> {
+    return this.requestJson(
+      `/api/zones/${encodeURIComponent(zoneId)}/access`,
+    );
+  }
+
+  listRoles(): Promise<RolesListResponse> {
+    return this.requestJson('/api/roles');
+  }
+
+  listPermissions(): Promise<{ permissions: PermissionRecord[] }> {
+    return this.requestJson('/api/permissions');
+  }
+
+  listPolicies(filters?: {
+    zoneId?: string;
+    status?: PolicyStatus;
+  }): Promise<{ organizationId: string; policies: PolicyRecord[] }> {
+    const q = buildQuery({
+      zoneId: filters?.zoneId,
+      status: filters?.status,
+    });
+    return this.requestJson(`/api/policies${q}`);
+  }
+
+  listDecisions(filters?: {
+    decision?: PolicyDecisionResult;
+    limit?: number;
+  }): Promise<{ organizationId: string; decisions: PolicyDecisionResponse[] }> {
+    const q = buildQuery({
+      decision: filters?.decision,
+      limit: filters?.limit,
+    });
+    return this.requestJson(`/api/decisions${q}`);
+  }
+
+  listDevices(filters?: {
+    employeeId?: string;
+    status?: DeviceTrustStatus;
+  }): Promise<{ organizationId: string; devices: DeviceRecord[] }> {
+    const q = buildQuery({
+      employeeId: filters?.employeeId,
+      status: filters?.status,
+    });
+    return this.requestJson(`/api/devices${q}`);
+  }
+
+  inspectDevicePosture(
+    deviceId: string,
+  ): Promise<DevicePostureInspectResponse> {
+    return this.requestJson(
+      `/api/devices/${encodeURIComponent(deviceId)}/posture`,
+    );
+  }
+
+  getDevicePostureHistory(deviceId: string): Promise<{
+    orgId: string;
+    deviceId: string;
+    history: PostureEvaluationResponse[];
+  }> {
+    return this.requestJson(
+      `/api/devices/${encodeURIComponent(deviceId)}/posture/history`,
+    );
+  }
+
+  listLocks(filters?: {
+    zoneId?: string;
+    status?: SmartLockRegistryStatus;
+  }): Promise<{ organizationId: string; locks: SmartLockWithStatus[] }> {
+    const q = buildQuery({
+      zoneId: filters?.zoneId,
+      status: filters?.status,
+    });
+    return this.requestJson(`/api/locks${q}`);
+  }
+
+  listLockHistory(filters?: {
+    zoneId?: string;
+    decision?: 'ALLOW' | 'DENY';
+  }): Promise<{ organizationId: string; history: LockAccessHistoryRecord[] }> {
+    const q = buildQuery({
+      zoneId: filters?.zoneId,
+      decision: filters?.decision,
+    });
+    return this.requestJson(`/api/locks/history${q}`);
+  }
+
+  listLockAdminActions(filters?: {
+    zoneId?: string;
+  }): Promise<{ organizationId: string; actions: LockAdminActionRecord[] }> {
+    const q = buildQuery({
+      zoneId: filters?.zoneId,
+    });
+    return this.requestJson(`/api/locks/admin-actions${q}`);
+  }
+
+  getRiskSummary(): Promise<RiskSummaryResponse> {
+    return this.requestJson('/api/risk/summary');
+  }
+
+  listRiskAssessments(filters?: {
+    employeeId?: string;
+    deviceId?: string;
+    classification?: RiskClassification;
+  }): Promise<{
+    organizationId: string;
+    assessments: RiskAssessmentRecord[];
+  }> {
+    const q = buildQuery({
+      employeeId: filters?.employeeId,
+      deviceId: filters?.deviceId,
+      classification: filters?.classification,
+    });
+    return this.requestJson(`/api/risk/assessments${q}`);
+  }
+
+  listSecurityEvents(filters?: {
+    eventType?: string;
+    reasonCode?: string;
+    limit?: number;
+  }): Promise<{ organizationId: string; events: SecurityEventRecord[] }> {
+    const q = buildQuery({
+      eventType: filters?.eventType,
+      reasonCode: filters?.reasonCode,
+      limit: filters?.limit,
+    });
+    return this.requestJson(`/api/security/events${q}`);
+  }
+}
+
+export function createApiClient(options?: ApiClientOptions): AegisApiClient {
+  return new AegisApiClient(options);
+}
