@@ -32,6 +32,7 @@ import type {
   EmployeeZoneAccessRecord,
   PermissionRecord,
   RoleRecord,
+  ZoneAccessLevel,
   ZoneRecord,
 } from '../../shared/types/rbac';
 import type {
@@ -109,6 +110,28 @@ export interface RegisterLockInput {
   description?: string;
   relockTtlSec?: number;
   offlineMode?: boolean;
+}
+
+export interface AssignEmployeeRoleInput {
+  roleId: string;
+  expiresAt?: number | null;
+}
+
+export interface EmployeeRoleAssignmentResponse {
+  assignment: {
+    orgId: string;
+    employeeId: string;
+    roleId: string;
+    roleName: string;
+    assignedBy: string;
+    expiresAt: number | null;
+  };
+}
+
+export interface GrantZoneAccessInput {
+  employeeId: string;
+  accessLevel?: ZoneAccessLevel;
+  expiresAt?: number | null;
 }
 
 function buildQuery(params: Record<string, string | number | undefined>): string {
@@ -266,6 +289,19 @@ export class AegisApiClient {
     });
   }
 
+  assignEmployeeRole(
+    employeeId: string,
+    input: AssignEmployeeRoleInput,
+  ): Promise<EmployeeRoleAssignmentResponse> {
+    return this.requestJson(
+      `/api/employees/${encodeURIComponent(employeeId)}/roles`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+  }
+
   listZones(): Promise<{ organizationId: string; zones: ZoneRecord[] }> {
     return this.requestJson('/api/zones');
   }
@@ -282,6 +318,19 @@ export class AegisApiClient {
   ): Promise<{ zoneId: string; assignments: EmployeeZoneAccessRecord[] }> {
     return this.requestJson(
       `/api/zones/${encodeURIComponent(zoneId)}/access`,
+    );
+  }
+
+  grantZoneAccess(
+    zoneId: string,
+    input: GrantZoneAccessInput,
+  ): Promise<{ assignment: EmployeeZoneAccessRecord }> {
+    return this.requestJson(
+      `/api/zones/${encodeURIComponent(zoneId)}/access`,
+      {
+        method: 'POST',
+        body: input,
+      },
     );
   }
 

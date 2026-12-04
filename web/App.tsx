@@ -5,6 +5,7 @@ import {
   CONSOLE_MODULES,
   deriveStartupSessionFromAuth,
   deriveStartupSessionFromError,
+  formatRoleCapabilitySummary,
   formatRoleLabel,
   type ConsoleModuleId,
   type StartupSessionState,
@@ -372,7 +373,12 @@ export function App({
           <p className="font-medium text-slate-700">
             Auth: {auth.authMethod === 'cloudflare_access' ? 'Cloudflare Access' : 'Dev Token'}
           </p>
-          <p className="mt-0.5">Read-only inspection mode</p>
+          <p className="mt-0.5 font-medium text-slate-700">
+            Role: {formatRoleLabel(activeOrg.role)}
+          </p>
+          <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+            {formatRoleCapabilitySummary(activeOrg.role)}
+          </p>
         </div>
       </aside>
 

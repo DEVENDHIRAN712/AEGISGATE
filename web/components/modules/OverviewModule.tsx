@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import type { AuthorizedOrganization } from '../../../shared/types/auth';
 import type { DeviceRecord } from '../../../shared/types/devices';
 import type { HealthResponse, ReadyResponse } from '../../../shared/types/health';
@@ -7,15 +8,25 @@ import type { EmployeeRecord, ZoneRecord } from '../../../shared/types/rbac';
 import type { RiskSummaryResponse } from '../../../shared/types/risk';
 import type { SecurityEventRecord } from '../../../shared/types/security';
 import { ApiError, type AegisApiClient } from '../../api/client';
+import {
+  createInitialDemoReport,
+  DEMO_DATASET_PLAN,
+  isStagingDemoEligible,
+  runDemoDatasetGeneration,
+  type DemoCategoryStatus,
+  type DemoRunReport,
+} from '../../console/demoGenerator';
 import { formatEpochTimestamp, type ConsoleModuleId } from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
   EmptyState,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatCard,
   StatusBadge,
+  type BadgeTone,
 } from '../ui';
 
 type SettledSlice<T> =
@@ -56,15 +67,228 @@ function sliceCount<T>(
   return String(slice.value.filter(predicate).length);
 }
 
+function demoStatusTone(status: DemoCategoryStatus): BadgeTone {
+  switch (status) {
+    case 'completed':
+      return 'success';
+    case 'running':
+      return 'info';
+    case 'partial_failure':
+      return 'warning';
+    case 'pending':
+      return 'neutral';
+  }
+}
+
+function StagingDemoGeneratorPanel({
+  client,
+  organization,
+  hostname,
+  onCompleted,
+}: {
+  client: AegisApiClient;
+  organization: AuthorizedOrganization;
+  hostname: string;
+  onCompleted: () => void;
+}) {
+  const [report, setReport] = useState<DemoRunReport>(() =>
+    createInitialDemoReport(),
+  );
+  const runningRef = useRef(false);
+  const isRunning = report.status === 'running';
+
+  async function handleRun() {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    try {
+      const result = await runDemoDatasetGeneration(client, {
+        hostname,
+        role: organization.role,
+        onProgress: (next) => setReport(next),
+      });
+      setReport(result);
+      onCompleted();
+    } finally {
+      runningRef.current = false;
+    }
+  }
+
+  const actionLabel = isRunning
+    ? 'Generating Demo Dataset...'
+    : report.status === 'partial_failure' || report.status === 'error'
+      ? 'Resume Demo Generation'
+      : report.status === 'completed'
+        ? 'Re-Verify Demo Dataset'
+        : 'Generate Demo Dataset';
+
+  const allErrors = DEMO_DATASET_PLAN.flatMap(
+    (plan) => report.categories[plan.key].errors,
+  );
+
+  return (
+    <Panel
+      title="Automated Demo Data Generator (Staging)"
+      description={`Idempotent demonstration dataset provisioning for ${organization.name} (${organization.slug}) — preserves existing admins & employees and excludes simulated posture or fake devices.`}
+      action={
+        <div className="flex items-center gap-2.5">
+          <StatusBadge label="Staging Owner Tool" tone="info" />
+          <button
+            type="button"
+            onClick={() => void handleRun()}
+            disabled={isRunning}
+            className="rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {actionLabel}
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        {report.status === 'completed' && (
+          <FormFeedbackBanner
+            feedback={{
+              kind: 'success',
+              title: 'Demo dataset provisioning complete',
+              detail: `${report.totals.created} created, ${report.totals.skipped} existing record(s) skipped safely, ${report.totals.failed} failed across ${report.totals.planned} planned operations.`,
+            }}
+          />
+        )}
+
+        {(report.status === 'partial_failure' || report.status === 'error') && (
+          <FormFeedbackBanner
+            feedback={{
+              kind: report.status === 'error' ? 'error' : 'warning',
+              title:
+                report.status === 'error'
+                  ? 'Demo generation interrupted'
+                  : 'Demo generation completed with partial failures',
+              detail:
+                report.fatalError ??
+                `${report.totals.created} created, ${report.totals.skipped} skipped, ${report.totals.failed} failed. Click "Resume Demo Generation" to retry only missing records.`,
+            }}
+          />
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-4">
+          <div className="rounded-md border border-slate-200 bg-slate-50/70 px-3 py-2">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+              Planned Operations
+            </p>
+            <p className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
+              {report.totals.planned}
+            </p>
+          </div>
+          <div className="rounded-md border border-emerald-200 bg-emerald-50/50 px-3 py-2">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-emerald-700">
+              Created
+            </p>
+            <p className="mt-0.5 text-lg font-semibold tabular-nums text-emerald-900">
+              {report.totals.created}
+            </p>
+          </div>
+          <div className="rounded-md border border-slate-200 bg-slate-50/70 px-3 py-2">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-600">
+              Skipped (Existing)
+            </p>
+            <p className="mt-0.5 text-lg font-semibold tabular-nums text-slate-900">
+              {report.totals.skipped}
+            </p>
+          </div>
+          <div className="rounded-md border border-rose-200 bg-rose-50/50 px-3 py-2">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-rose-700">
+              Failed
+            </p>
+            <p className="mt-0.5 text-lg font-semibold tabular-nums text-rose-900">
+              {report.totals.failed}
+            </p>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs font-medium uppercase tracking-wider text-slate-500">
+                <th className="pb-2 pr-4">Resource Category</th>
+                <th className="pb-2 pr-4">Plan Scope</th>
+                <th className="pb-2 pr-4 text-right">Progress</th>
+                <th className="pb-2 pr-4 text-right">Created</th>
+                <th className="pb-2 pr-4 text-right">Skipped</th>
+                <th className="pb-2 pr-4 text-right">Failed</th>
+                <th className="pb-2">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {DEMO_DATASET_PLAN.map((plan) => {
+                const cat = report.categories[plan.key];
+                return (
+                  <tr key={plan.key}>
+                    <td className="py-2.5 pr-4 font-medium text-slate-900">
+                      {plan.label}
+                    </td>
+                    <td className="py-2.5 pr-4 text-xs text-slate-500">
+                      {plan.description}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono text-xs text-slate-700">
+                      {cat.processed}/{cat.planned}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono text-xs text-emerald-700">
+                      {cat.created}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono text-xs text-slate-600">
+                      {cat.skipped}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono text-xs text-rose-700">
+                      {cat.failed}
+                    </td>
+                    <td className="py-2.5">
+                      <StatusBadge
+                        label={cat.status.replace('_', ' ')}
+                        tone={demoStatusTone(cat.status)}
+                        showDot
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {allErrors.length > 0 && (
+          <div className="rounded-md border border-rose-200 bg-rose-50/70 p-3">
+            <p className="text-xs font-semibold text-rose-900">
+              Failure Details ({allErrors.length})
+            </p>
+            <ul className="mt-1.5 list-disc space-y-1 pl-4 font-mono text-[11px] text-rose-800">
+              {allErrors.map((msg, idx) => (
+                <li key={`${idx}:${msg}`}>{msg}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
 export function OverviewModule({
   client,
   organization,
   onNavigate,
+  demoHostname,
 }: {
   client: AegisApiClient;
   organization: AuthorizedOrganization;
   onNavigate: (module: ConsoleModuleId) => void;
+  demoHostname?: string;
 }) {
+  const resolvedHostname =
+    demoHostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  const showDemoGenerator = isStagingDemoEligible(
+    resolvedHostname,
+    organization.role,
+  );
   const { data, loading, reload } = useAsyncResource<OverviewBundle>(async () => {
     const [
       employees,
@@ -227,6 +451,15 @@ export function OverviewModule({
               tone={readyState === 'ready' ? 'success' : 'danger'}
             />
           </div>
+
+          {showDemoGenerator && (
+            <StagingDemoGeneratorPanel
+              client={client}
+              organization={organization}
+              hostname={resolvedHostname}
+              onCompleted={reload}
+            />
+          )}
 
           <div className="grid gap-6 lg:grid-cols-2">
             <Panel

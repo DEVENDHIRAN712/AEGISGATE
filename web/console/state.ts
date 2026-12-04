@@ -136,6 +136,21 @@ export function formatRoleLabel(role: MembershipRole): string {
   }
 }
 
+export function formatRoleCapabilitySummary(role: MembershipRole): string {
+  switch (role) {
+    case 'organization_owner':
+      return 'Full org management (privileged roles, policies & locks)';
+    case 'security_admin':
+      return 'Operational provisioning (employees, zones L1–L5, locks)';
+    case 'security_operator':
+      return 'Zone access & posture management (L1–L4)';
+    case 'auditor':
+      return 'Audit, risk & compliance inspection';
+    case 'read_only':
+      return 'Read-only inspection access';
+  }
+}
+
 export function formatEpochTimestamp(
   value: number | string | null | undefined,
 ): string {
