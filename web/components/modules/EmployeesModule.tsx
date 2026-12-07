@@ -4,12 +4,19 @@ import type {
   EmployeeDetailResponse,
   EmployeeRecord,
   EmployeeStatus,
+  RoleRecord,
+  ZoneAccessLevel,
+  ZoneRecord,
 } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
 import {
   formatCreateErrorMessage,
   getAdminCapabilities,
+  isPrivilegedOperationalRole,
+  validateAssignEmployeeRoleForm,
   validateEmployeeForm,
+  validateGrantZoneAccessForm,
+  type AssignEmployeeRoleFormDraft,
   type EmployeeFormDraft,
 } from '../../console/forms';
 import { formatEpochTimestamp } from '../../console/state';
@@ -33,6 +40,23 @@ const INITIAL_DRAFT: EmployeeFormDraft = {
   fullName: '',
   department: '',
   status: 'active',
+};
+
+const INITIAL_ASSIGN_ROLE_DRAFT: AssignEmployeeRoleFormDraft = {
+  roleId: '',
+  expiresAtIso: '',
+};
+
+interface ZoneGrantDraftState {
+  zoneId: string;
+  accessLevel: ZoneAccessLevel;
+  expiresAtIso: string;
+}
+
+const INITIAL_ZONE_GRANT_DRAFT: ZoneGrantDraftState = {
+  zoneId: '',
+  accessLevel: 'entry',
+  expiresAtIso: '',
 };
 
 export function EmployeesModule({
@@ -59,6 +83,32 @@ export function EmployeesModule({
   );
   const [submitting, setSubmitting] = useState(false);
 
+  const [assignDraft, setAssignDraft] = useState<AssignEmployeeRoleFormDraft>(
+    INITIAL_ASSIGN_ROLE_DRAFT,
+  );
+  const [assignErrors, setAssignErrors] = useState<Record<string, string>>({});
+  const [assignFeedback, setAssignFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [assigningRole, setAssigningRole] = useState(false);
+
+  const [grantDraft, setGrantDraft] = useState<ZoneGrantDraftState>(
+    INITIAL_ZONE_GRANT_DRAFT,
+  );
+  const [grantErrors, setGrantErrors] = useState<Record<string, string>>({});
+  const [grantFeedback, setGrantFeedback] = useState<FormFeedback | null>(null);
+  const [grantingZone, setGrantingZone] = useState(false);
+
+  function selectEmployee(nextId: string | null) {
+    setSelectedId(nextId);
+    setAssignDraft(INITIAL_ASSIGN_ROLE_DRAFT);
+    setAssignErrors({});
+    setAssignFeedback(null);
+    setGrantDraft(INITIAL_ZONE_GRANT_DRAFT);
+    setGrantErrors({});
+    setGrantFeedback(null);
+  }
+
   const listState = useAsyncResource<{
     organizationId: string;
     employees: EmployeeRecord[];
@@ -74,6 +124,27 @@ export function EmployeesModule({
     () => (selectedId ? client.getEmployeeDetail(selectedId) : Promise.resolve(null)),
     [client, orgId, selectedId],
   );
+
+  const rolesCatalogState = useAsyncResource<RoleRecord[] | null>(
+    async () => {
+      if (!capabilities.canManageRoles) return null;
+      const res = await client.listRoles();
+      return res.roles;
+    },
+    [client, orgId, capabilities.canManageRoles],
+  );
+
+  const zonesCatalogState = useAsyncResource<ZoneRecord[] | null>(
+    async () => {
+      if (!capabilities.canManageZones) return null;
+      const res = await client.listZones();
+      return res.zones;
+    },
+    [client, orgId, capabilities.canManageZones],
+  );
+
+  const availableRoles = rolesCatalogState.data ?? [];
+  const availableZones = zonesCatalogState.data ?? [];
 
   const filteredEmployees = useMemo(() => {
     const items = listState.data?.employees ?? [];
@@ -106,7 +177,7 @@ export function EmployeesModule({
       const res = await client.createEmployee(validated.payload);
       setDraft(INITIAL_DRAFT);
       setCreateOpen(false);
-      setSelectedId(res.employee.id);
+      selectEmployee(res.employee.id);
       setBannerFeedback({
         kind: 'success',
         title: `Employee created: ${res.employee.fullName}`,
@@ -125,6 +196,110 @@ export function EmployeesModule({
     }
   }
 
+  async function handleAssignRoleSubmit() {
+    if (assigningRole || !detailState.data) return;
+    setAssignFeedback(null);
+    const validated = validateAssignEmployeeRoleForm(
+      assignDraft,
+      availableRoles,
+      detailState.data.employee.status,
+      adminRole,
+    );
+    if (!validated.ok) {
+      setAssignErrors(validated.fieldErrors);
+      setAssignFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setAssignErrors({});
+    setAssigningRole(true);
+    try {
+      const res = await client.assignEmployeeRole(
+        detailState.data.employee.id,
+        validated.payload,
+      );
+      setAssignDraft(INITIAL_ASSIGN_ROLE_DRAFT);
+      setAssignFeedback({
+        kind: 'success',
+        title: `Role assigned: ${res.assignment.roleName}`,
+        detail: res.assignment.expiresAt
+          ? `Expires ${formatEpochTimestamp(res.assignment.expiresAt)}.`
+          : 'Permanent assignment (no expiration).',
+      });
+      detailState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setAssignFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setAssigningRole(false);
+    }
+  }
+
+  async function handleGrantZoneSubmit() {
+    if (grantingZone || !detailState.data) return;
+    setGrantFeedback(null);
+    const validated = validateGrantZoneAccessForm(
+      {
+        employeeId: detailState.data.employee.id,
+        zoneId: grantDraft.zoneId,
+        accessLevel: grantDraft.accessLevel,
+        expiresAtIso: grantDraft.expiresAtIso,
+      },
+      availableZones,
+      detailState.data.employee.status,
+      adminRole,
+    );
+    if (!validated.ok) {
+      setGrantErrors(validated.fieldErrors);
+      setGrantFeedback({
+        kind: 'error',
+        title: 'Validation error',
+        detail: validated.summary,
+      });
+      return;
+    }
+
+    setGrantErrors({});
+    setGrantingZone(true);
+    try {
+      const res = await client.grantZoneAccess(
+        validated.payload.zoneId,
+        validated.payload.input,
+      );
+      const zoneName =
+        availableZones.find((z) => z.id === res.assignment.zoneId)?.name ??
+        res.assignment.zoneId;
+      setGrantDraft(INITIAL_ZONE_GRANT_DRAFT);
+      setGrantFeedback({
+        kind: 'success',
+        title: `Zone access granted: ${zoneName}`,
+        detail: `Level '${res.assignment.accessLevel}'${
+          res.assignment.expiresAt
+            ? ` · Expires ${formatEpochTimestamp(res.assignment.expiresAt)}`
+            : ' · No expiration'
+        }.`,
+      });
+      detailState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setGrantFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setGrantingZone(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <ModuleToolbar
@@ -134,6 +309,8 @@ export function EmployeesModule({
         onRefresh={() => {
           listState.reload();
           if (selectedId) detailState.reload();
+          if (capabilities.canManageRoles) rolesCatalogState.reload();
+          if (capabilities.canManageZones) zonesCatalogState.reload();
         }}
         actions={
           capabilities.canManageEmployees ? (
@@ -163,7 +340,7 @@ export function EmployeesModule({
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value as 'all' | EmployeeStatus);
-                setSelectedId(null);
+                selectEmployee(null);
               }}
               className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-500 focus:outline-none"
             >
@@ -296,7 +473,7 @@ export function EmployeesModule({
                     return (
                       <tr
                         key={emp.id}
-                        onClick={() => setSelectedId(emp.id)}
+                        onClick={() => selectEmployee(emp.id)}
                         className={`cursor-pointer transition ${
                           isSelected ? 'bg-slate-100/80' : 'hover:bg-slate-50'
                         }`}
@@ -373,11 +550,18 @@ export function EmployeesModule({
                       {detailState.data.roles.map((r) => (
                         <li
                           key={r.roleId}
-                          className="flex items-center justify-between rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
+                          className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
                         >
-                          <span className="font-medium text-slate-800">
-                            {r.roleName}
-                          </span>
+                          <div>
+                            <p className="font-medium text-slate-800">
+                              {r.roleName}
+                            </p>
+                            {r.expiresAt && (
+                              <p className="font-mono text-[11px] text-slate-500">
+                                Expires {formatEpochTimestamp(r.expiresAt)}
+                              </p>
+                            )}
+                          </div>
                           <span className="font-mono text-slate-500">
                             P{r.priority}
                           </span>
@@ -419,7 +603,7 @@ export function EmployeesModule({
                       {detailState.data.zoneAccess.map((g) => (
                         <li
                           key={`${g.zoneId}:${g.status}`}
-                          className="flex items-center justify-between rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
+                          className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
                         >
                           <div>
                             <p className="font-medium text-slate-800">
@@ -427,6 +611,9 @@ export function EmployeesModule({
                             </p>
                             <p className="font-mono text-[11px] text-slate-500">
                               {g.accessLevel}
+                              {g.expiresAt
+                                ? ` · Expires ${formatEpochTimestamp(g.expiresAt)}`
+                                : ''}
                             </p>
                           </div>
                           <StatusBadge label={g.status} />
@@ -435,6 +622,274 @@ export function EmployeesModule({
                     </ul>
                   )}
                 </div>
+
+                {capabilities.canManageRoles && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleAssignRoleSubmit();
+                    }}
+                    noValidate
+                    className="space-y-3 border-t border-slate-200 pt-4"
+                  >
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                      Assign Operational Role
+                    </h3>
+
+                    {detailState.data.employee.status !== 'active' && (
+                      <p className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                        Cannot assign operational roles while employee status is{' '}
+                        <span className="font-mono font-medium">
+                          {detailState.data.employee.status}
+                        </span>
+                        .
+                      </p>
+                    )}
+
+                    {Boolean(rolesCatalogState.error) && (
+                      <ErrorBanner
+                        error={rolesCatalogState.error}
+                        onRetry={rolesCatalogState.reload}
+                      />
+                    )}
+
+                    {assignFeedback && (
+                      <FormFeedbackBanner
+                        feedback={assignFeedback}
+                        onDismiss={() => setAssignFeedback(null)}
+                      />
+                    )}
+
+                    <FieldLabel
+                      label="Operational Role"
+                      required
+                      error={assignErrors.roleId ?? assignErrors.authority}
+                    >
+                      <select
+                        aria-label="Operational Role to Assign"
+                        value={assignDraft.roleId}
+                        onChange={(e) =>
+                          setAssignDraft((d) => ({
+                            ...d,
+                            roleId: e.target.value,
+                          }))
+                        }
+                        disabled={
+                          assigningRole ||
+                          rolesCatalogState.loading ||
+                          detailState.data.employee.status !== 'active'
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                      >
+                        <option value="">
+                          {rolesCatalogState.loading
+                            ? 'Loading roles...'
+                            : 'Select an operational role...'}
+                        </option>
+                        {availableRoles.map((r) => {
+                          const priv = isPrivilegedOperationalRole(r);
+                          const blocked =
+                            priv && !capabilities.canAssignPrivilegedRoles;
+                          return (
+                            <option key={r.id} value={r.id} disabled={blocked}>
+                              {r.name} (P{r.priority})
+                              {priv ? ' · Privileged' : ''}
+                              {blocked ? ' (Owner Only)' : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </FieldLabel>
+
+                    <FieldLabel
+                      label="Expiration (Optional)"
+                      hint="Converted to UTC Unix seconds."
+                      error={assignErrors.expiresAt}
+                    >
+                      <input
+                        type="datetime-local"
+                        aria-label="Role Assignment Expiration"
+                        value={assignDraft.expiresAtIso}
+                        onChange={(e) =>
+                          setAssignDraft((d) => ({
+                            ...d,
+                            expiresAtIso: e.target.value,
+                          }))
+                        }
+                        disabled={
+                          assigningRole ||
+                          detailState.data.employee.status !== 'active'
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                      />
+                    </FieldLabel>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        assigningRole ||
+                        rolesCatalogState.loading ||
+                        detailState.data.employee.status !== 'active' ||
+                        availableRoles.length === 0
+                      }
+                      className="w-full rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {assigningRole ? 'Assigning Role...' : 'Assign Role'}
+                    </button>
+                  </form>
+                )}
+
+                {capabilities.canManageZones && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleGrantZoneSubmit();
+                    }}
+                    noValidate
+                    className="space-y-3 border-t border-slate-200 pt-4"
+                  >
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                      Grant Zone Access
+                    </h3>
+
+                    {detailState.data.employee.status !== 'active' && (
+                      <p className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                        Cannot grant zone access while employee status is{' '}
+                        <span className="font-mono font-medium">
+                          {detailState.data.employee.status}
+                        </span>
+                        .
+                      </p>
+                    )}
+
+                    {Boolean(zonesCatalogState.error) && (
+                      <ErrorBanner
+                        error={zonesCatalogState.error}
+                        onRetry={zonesCatalogState.reload}
+                      />
+                    )}
+
+                    {grantFeedback && (
+                      <FormFeedbackBanner
+                        feedback={grantFeedback}
+                        onDismiss={() => setGrantFeedback(null)}
+                      />
+                    )}
+
+                    <FieldLabel
+                      label="Security Zone"
+                      required
+                      error={grantErrors.zoneId}
+                    >
+                      <select
+                        aria-label="Security Zone to Grant"
+                        value={grantDraft.zoneId}
+                        onChange={(e) =>
+                          setGrantDraft((d) => ({
+                            ...d,
+                            zoneId: e.target.value,
+                          }))
+                        }
+                        disabled={
+                          grantingZone ||
+                          zonesCatalogState.loading ||
+                          detailState.data.employee.status !== 'active'
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                      >
+                        <option value="">
+                          {zonesCatalogState.loading
+                            ? 'Loading zones...'
+                            : 'Select a security zone...'}
+                        </option>
+                        {availableZones.map((z) => (
+                          <option
+                            key={z.id}
+                            value={z.id}
+                            disabled={z.status === 'inactive'}
+                          >
+                            {z.name} ({z.facility} · L{z.sensitivityLevel}
+                            {z.status === 'inactive' ? ' · Inactive' : ''})
+                          </option>
+                        ))}
+                      </select>
+                    </FieldLabel>
+
+                    <FieldLabel
+                      label="Access Level"
+                      required
+                      error={grantErrors.accessLevel}
+                    >
+                      <select
+                        aria-label="Zone Access Level"
+                        value={grantDraft.accessLevel}
+                        onChange={(e) =>
+                          setGrantDraft((d) => ({
+                            ...d,
+                            accessLevel: e.target.value as ZoneAccessLevel,
+                          }))
+                        }
+                        disabled={
+                          grantingZone ||
+                          detailState.data.employee.status !== 'active'
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                      >
+                        <option value="entry">entry (Standard Entry)</option>
+                        <option value="escort">escort (Escorted Access)</option>
+                        <option
+                          value="restricted_override"
+                          disabled={
+                            !capabilities.canAssignRestrictedZoneOverride
+                          }
+                        >
+                          restricted_override
+                          {capabilities.canAssignRestrictedZoneOverride
+                            ? ' (Admin/Owner)'
+                            : ' (Admin/Owner Only)'}
+                        </option>
+                      </select>
+                    </FieldLabel>
+
+                    <FieldLabel
+                      label="Expiration (Optional)"
+                      hint="Converted to UTC Unix seconds."
+                      error={grantErrors.expiresAt}
+                    >
+                      <input
+                        type="datetime-local"
+                        aria-label="Zone Access Expiration"
+                        value={grantDraft.expiresAtIso}
+                        onChange={(e) =>
+                          setGrantDraft((d) => ({
+                            ...d,
+                            expiresAtIso: e.target.value,
+                          }))
+                        }
+                        disabled={
+                          grantingZone ||
+                          detailState.data.employee.status !== 'active'
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                      />
+                    </FieldLabel>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        grantingZone ||
+                        zonesCatalogState.loading ||
+                        detailState.data.employee.status !== 'active' ||
+                        availableZones.length === 0
+                      }
+                      className="w-full rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {grantingZone
+                        ? 'Granting Zone Access...'
+                        : 'Grant Zone Access'}
+                    </button>
+                  </form>
+                )}
               </div>
             )}
           </Panel>

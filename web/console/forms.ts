@@ -4,14 +4,18 @@ import type { PostureCheckType } from '../../shared/types/posture';
 import type {
   EmployeeStatus,
   PermissionRecord,
+  RoleRecord,
+  ZoneAccessLevel,
   ZoneRecord,
 } from '../../shared/types/rbac';
 import {
   ApiError,
+  type AssignEmployeeRoleInput,
   type CreateEmployeeInput,
   type CreatePolicyInput,
   type CreateRoleInput,
   type CreateZoneInput,
+  type GrantZoneAccessInput,
   type RegisterLockInput,
 } from '../api/client';
 
@@ -23,6 +27,7 @@ export interface AdminCapabilitySummary {
   canManageEmployees: boolean;
   canManageZones: boolean;
   canCreateLevel5Zone: boolean;
+  canAssignRestrictedZoneOverride: boolean;
   canManageRoles: boolean;
   canAssignPrivilegedRoles: boolean;
   canManagePolicies: boolean;
@@ -65,6 +70,7 @@ export function getAdminCapabilities(
     canManageEmployees: isOwnerOrAdmin,
     canManageZones: isOperatorOrAbove,
     canCreateLevel5Zone: isOwnerOrAdmin,
+    canAssignRestrictedZoneOverride: isOwnerOrAdmin,
     canManageRoles: isOwnerOrAdmin,
     canAssignPrivilegedRoles: isOwner,
     canManagePolicies: isOwnerOrAdmin,
@@ -564,6 +570,185 @@ export function validateLockForm(
       description,
       relockTtlSec,
       offlineMode: draft.offlineMode,
+    },
+  };
+}
+
+// =========================================================================
+// 6. Employee Role Assignment & Zone Access Grant Validation
+// =========================================================================
+
+export function isPrivilegedOperationalRole(role: RoleRecord): boolean {
+  return (
+    role.priority < 20 ||
+    role.permissions.some(
+      (p) =>
+        p.isPrivileged ||
+        PRIVILEGED_OPERATIONAL_PERMISSIONS.has(p.resourceAction),
+    )
+  );
+}
+
+function parseOptionalFutureExpiry(
+  rawIso: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): { value: number | null; error?: string } {
+  const trimmed = rawIso.trim();
+  if (!trimmed) return { value: null };
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return {
+      value: null,
+      error: 'Expiration must be a valid date and time.',
+    };
+  }
+  const sec = Math.floor(parsedMs / 1000);
+  if (sec <= nowSec) {
+    return {
+      value: null,
+      error: 'Expiration must be strictly in the future.',
+    };
+  }
+  return { value: sec };
+}
+
+export interface AssignEmployeeRoleFormDraft {
+  roleId: string;
+  expiresAtIso: string;
+}
+
+export function validateAssignEmployeeRoleForm(
+  draft: AssignEmployeeRoleFormDraft,
+  availableRoles: readonly RoleRecord[],
+  employeeStatus: EmployeeStatus,
+  adminRole?: MembershipRole,
+  nowSec?: number,
+): ValidationResult<AssignEmployeeRoleInput> {
+  const fieldErrors: Record<string, string> = {};
+  const roleId = draft.roleId.trim();
+
+  if (employeeStatus !== 'active') {
+    fieldErrors.employeeStatus =
+      'Cannot assign operational roles to a suspended or offboarded employee.';
+  }
+
+  if (!roleId) {
+    fieldErrors.roleId = 'Select an operational role to assign.';
+  } else {
+    const targetRole = availableRoles.find((r) => r.id === roleId);
+    if (!targetRole) {
+      fieldErrors.roleId =
+        'Selected operational role was not found in the active organization.';
+    } else if (
+      adminRole &&
+      adminRole !== 'organization_owner' &&
+      isPrivilegedOperationalRole(targetRole)
+    ) {
+      fieldErrors.authority =
+        'Only organization_owner may assign priority < 20 or privileged operational roles.';
+    }
+  }
+
+  const parsedExpiry = parseOptionalFutureExpiry(draft.expiresAtIso, nowSec);
+  if (parsedExpiry.error) {
+    fieldErrors.expiresAt = parsedExpiry.error;
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return {
+      ok: false,
+      fieldErrors,
+      summary: Object.values(fieldErrors)[0]!,
+    };
+  }
+
+  return {
+    ok: true,
+    payload: {
+      roleId,
+      expiresAt: parsedExpiry.value,
+    },
+  };
+}
+
+export interface GrantZoneAccessFormDraft {
+  employeeId: string;
+  zoneId: string;
+  accessLevel: ZoneAccessLevel;
+  expiresAtIso: string;
+}
+
+export function validateGrantZoneAccessForm(
+  draft: GrantZoneAccessFormDraft,
+  availableZones: readonly ZoneRecord[],
+  employeeStatus: EmployeeStatus,
+  adminRole?: MembershipRole,
+  nowSec?: number,
+): ValidationResult<{ zoneId: string; input: GrantZoneAccessInput }> {
+  const fieldErrors: Record<string, string> = {};
+  const zoneId = draft.zoneId.trim();
+  const employeeId = draft.employeeId.trim();
+
+  if (employeeStatus !== 'active') {
+    fieldErrors.employeeStatus =
+      'Cannot grant zone access to a suspended or offboarded employee.';
+  }
+
+  if (!employeeId) {
+    fieldErrors.employeeId = 'Select an active employee.';
+  }
+
+  if (!zoneId) {
+    fieldErrors.zoneId = 'Select a target security zone.';
+  } else {
+    const targetZone = availableZones.find((z) => z.id === zoneId);
+    if (!targetZone) {
+      fieldErrors.zoneId =
+        'Selected zone was not found in the active organization.';
+    } else if (targetZone.status === 'inactive') {
+      fieldErrors.zoneId = 'Cannot grant access to an inactive zone.';
+    }
+  }
+
+  if (
+    draft.accessLevel !== 'entry' &&
+    draft.accessLevel !== 'escort' &&
+    draft.accessLevel !== 'restricted_override'
+  ) {
+    fieldErrors.accessLevel =
+      'Access level must be entry, escort, or restricted_override.';
+  } else if (
+    draft.accessLevel === 'restricted_override' &&
+    adminRole &&
+    adminRole !== 'organization_owner' &&
+    adminRole !== 'security_admin'
+  ) {
+    fieldErrors.accessLevel =
+      'Only security_admin or organization_owner may grant restricted_override zone access.';
+  }
+
+  const parsedExpiry = parseOptionalFutureExpiry(draft.expiresAtIso, nowSec);
+  if (parsedExpiry.error) {
+    fieldErrors.expiresAt = parsedExpiry.error;
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return {
+      ok: false,
+      fieldErrors,
+      summary: Object.values(fieldErrors)[0]!,
+    };
+  }
+
+  return {
+    ok: true,
+    payload: {
+      zoneId,
+      input: {
+        employeeId,
+        accessLevel: draft.accessLevel,
+        expiresAt: parsedExpiry.value,
+      },
     },
   };
 }
