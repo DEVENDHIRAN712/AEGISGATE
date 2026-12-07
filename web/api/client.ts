@@ -1,7 +1,10 @@
 import type { AuthErrorResponse, AuthMeResponse } from '../../shared/types/auth';
 import type {
+  DevicePlatform,
   DeviceRecord,
   DeviceTrustStatus,
+  EcP256PublicJwk,
+  EnrollmentChallengeResponse,
 } from '../../shared/types/devices';
 import type { HealthResponse, ReadyResponse } from '../../shared/types/health';
 import type {
@@ -13,6 +16,7 @@ import type {
   SmartLockWithStatus,
 } from '../../shared/types/locks';
 import type {
+  AccessEnforcementResponse,
   AllowedHoursWindow,
   PolicyDecisionResponse,
   PolicyDecisionResult,
@@ -46,12 +50,19 @@ import type { MembershipRole } from '../../shared/types/auth';
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly decisionId?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    decisionId?: string,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.decisionId = decisionId;
   }
 }
 
@@ -134,6 +145,31 @@ export interface GrantZoneAccessInput {
   expiresAt?: number | null;
 }
 
+export interface InitiateDeviceEnrollmentInput {
+  employeeId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+}
+
+export interface CompleteDeviceEnrollmentInput {
+  challengeId: string;
+  publicKeyJwk: EcP256PublicJwk;
+  signature: string;
+}
+
+function isValidPolicyDenyResponse(parsed: unknown): boolean {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const candidate = parsed as Record<string, unknown>;
+  return (
+    candidate.decision === 'DENY' &&
+    typeof candidate.decisionId === 'string' &&
+    candidate.decisionId.trim().length > 0 &&
+    !('error' in candidate)
+  );
+}
+
 function buildQuery(params: Record<string, string | number | undefined>): string {
   const qs = new URLSearchParams();
   for (const [key, val] of Object.entries(params)) {
@@ -165,13 +201,20 @@ export class AegisApiClient {
     this.orgId = orgId?.trim() || null;
   }
 
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
   private async requestJson<T>(
     path: string,
     options: {
       method?: 'GET' | 'POST';
       body?: unknown;
+      rawBody?: string;
+      extraHeaders?: Record<string, string>;
       orgId?: string | null;
       allowDegraded503?: boolean;
+      allowPolicyDeny403?: boolean;
     } = {},
   ): Promise<T> {
     const method = options.method ?? 'GET';
@@ -184,13 +227,22 @@ export class AegisApiClient {
       headers.set('X-Org-Id', effectiveOrgId);
     }
 
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) {
+        headers.set(k, v);
+      }
+    }
+
     const requestInit: Record<string, unknown> = {
       method,
       credentials: 'same-origin',
       headers,
     };
 
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      requestInit.body = options.rawBody;
+    } else if (options.body !== undefined) {
       headers.set('Content-Type', 'application/json');
       requestInit.body = JSON.stringify(options.body);
     }
@@ -220,10 +272,18 @@ export class AegisApiClient {
       return parsed as T;
     }
 
+    if (
+      options.allowPolicyDeny403 &&
+      res.status === 403 &&
+      isValidPolicyDenyResponse(parsed)
+    ) {
+      return parsed as T;
+    }
+
     if (!res.ok) {
       const errBody =
         parsed !== null && typeof parsed === 'object'
-          ? (parsed as Partial<AuthErrorResponse>)
+          ? (parsed as Partial<AuthErrorResponse> & { decisionId?: string })
           : null;
       const code =
         typeof errBody?.code === 'string' && errBody.code
@@ -233,7 +293,9 @@ export class AegisApiClient {
         typeof errBody?.error === 'string' && errBody.error
           ? errBody.error
           : `Request failed with status ${res.status}`;
-      throw new ApiError(res.status, code, message);
+      const decisionId =
+        typeof errBody?.decisionId === 'string' ? errBody.decisionId : undefined;
+      throw new ApiError(res.status, code, message, decisionId);
     }
 
     if (parsed === null) {
@@ -387,6 +449,36 @@ export class AegisApiClient {
       status: filters?.status,
     });
     return this.requestJson(`/api/devices${q}`);
+  }
+
+  initiateDeviceEnrollment(
+    input: InitiateDeviceEnrollmentInput,
+  ): Promise<EnrollmentChallengeResponse> {
+    return this.requestJson('/api/devices/enroll/initiate', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  completeDeviceEnrollment(
+    input: CompleteDeviceEnrollmentInput,
+  ): Promise<{ device: DeviceRecord }> {
+    return this.requestJson('/api/devices/enroll/complete', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  evaluateAccess(options: {
+    rawBodyText: string;
+    signedHeaders: Record<string, string>;
+  }): Promise<AccessEnforcementResponse> {
+    return this.requestJson('/api/access/evaluate', {
+      method: 'POST',
+      rawBody: options.rawBodyText,
+      extraHeaders: options.signedHeaders,
+      allowPolicyDeny403: true,
+    });
   }
 
   inspectDevicePosture(

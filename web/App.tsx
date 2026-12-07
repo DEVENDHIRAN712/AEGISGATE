@@ -194,6 +194,7 @@ function ActiveModuleView({
           key={`devices:${organization.id}`}
           client={client}
           orgId={organization.id}
+          adminRole={organization.role}
         />
       );
     case 'locks':

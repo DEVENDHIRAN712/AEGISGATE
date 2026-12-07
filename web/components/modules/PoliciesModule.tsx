@@ -1,17 +1,25 @@
 import { useState } from 'react';
 import type { MembershipRole } from '../../../shared/types/auth';
+import type { DeviceRecord } from '../../../shared/types/devices';
 import type {
+  AccessEnforcementResponse,
   PolicyDecisionResponse,
   PolicyRecord,
   PolicyStatus,
 } from '../../../shared/types/policy';
 import type { PostureCheckType } from '../../../shared/types/posture';
 import type {
+  EmployeeRecord,
   PermissionRecord,
   RoleRecord,
   ZoneRecord,
 } from '../../../shared/types/rbac';
 import { ApiError, type AegisApiClient } from '../../api/client';
+import {
+  executeSignedAccessEvaluation,
+  isStagingDeviceWorkflowEligible,
+  type SupportedAccessAction,
+} from '../../console/deviceWorkflows';
 import {
   formatCreateErrorMessage,
   getAdminCapabilities,
@@ -22,6 +30,7 @@ import {
   type PolicyFormDraft,
 } from '../../console/forms';
 import { formatEpochTimestamp } from '../../console/state';
+import { getStoredDeviceKey } from '../../crypto/deviceKeys';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
   CreateActionButton,
@@ -60,15 +69,36 @@ function formatHoursWindow(policy: PolicyRecord): string {
   return `UTC ${String(startHourUtc).padStart(2, '0')}:00–${String(endHourUtc).padStart(2, '0')}:00 (${daysUtc.join(',')})`;
 }
 
+type AccessEvalOutcome =
+  | { kind: 'decision'; response: AccessEnforcementResponse }
+  | {
+      kind: 'auth_failure';
+      title: string;
+      detail: string;
+      decisionId?: string;
+    };
+
 export function PoliciesModule({
   client,
   orgId,
   adminRole = 'read_only',
+  workflowHostname,
 }: {
   client: AegisApiClient;
   orgId: string;
   adminRole?: MembershipRole;
+  workflowHostname?: string;
 }) {
+  const resolvedHostname =
+    workflowHostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  const resolvedProtocol =
+    typeof window !== 'undefined' ? window.location.protocol : 'https:';
+  const showSignedEvaluator = isStagingDeviceWorkflowEligible(
+    resolvedHostname,
+    adminRole,
+  );
+
   const capabilities = getAdminCapabilities(adminRole);
   const [statusFilter, setStatusFilter] = useState<'all' | PolicyStatus>('all');
   const [tab, setTab] = useState<'policies' | 'decisions'>('policies');
@@ -80,6 +110,15 @@ export function PoliciesModule({
     null,
   );
   const [submitting, setSubmitting] = useState(false);
+
+  const [evalDeviceId, setEvalDeviceId] = useState('');
+  const [evalEmployeeId, setEvalEmployeeId] = useState('');
+  const [evalZoneId, setEvalZoneId] = useState('');
+  const [evalAction, setEvalAction] =
+    useState<SupportedAccessAction>('zone:enter');
+  const [evaluating, setEvaluating] = useState(false);
+  const [evalOutcome, setEvalOutcome] = useState<AccessEvalOutcome | null>(null);
+  const [decisionsRefreshTick, setDecisionsRefreshTick] = useState(0);
 
   const policiesState = useAsyncResource<{
     organizationId: string;
@@ -97,35 +136,54 @@ export function PoliciesModule({
     decisions: PolicyDecisionResponse[];
   } | null>(
     () => (tab === 'decisions' ? client.listDecisions({ limit: 50 }) : Promise.resolve(null)),
-    [client, orgId, tab],
+    [client, orgId, tab, decisionsRefreshTick],
   );
 
   const catalogState = useAsyncResource<{
     zones: ZoneRecord[];
     roles: RoleRecord[];
     operationalPerms: PermissionRecord[];
+    devices: DeviceRecord[];
+    employees: EmployeeRecord[];
   } | null>(
     async () => {
       if (!capabilities.canManagePolicies) return null;
-      const [zonesRes, rolesRes, permsRes] = await Promise.all([
-        client.listZones(),
-        client.listRoles(),
-        client.listPermissions(),
-      ]);
+      const [zonesRes, rolesRes, permsRes, devicesRes, employeesRes] =
+        await Promise.all([
+          client.listZones(),
+          client.listRoles(),
+          client.listPermissions(),
+          showSignedEvaluator
+            ? client.listDevices()
+            : Promise.resolve({ organizationId: orgId, devices: [] as DeviceRecord[] }),
+          showSignedEvaluator
+            ? client.listEmployees()
+            : Promise.resolve({ organizationId: orgId, employees: [] as EmployeeRecord[] }),
+        ]);
       return {
         zones: zonesRes.zones,
         roles: rolesRes.roles,
         operationalPerms: permsRes.permissions.filter(
           (p) => p.scope === 'operational',
         ),
+        devices: devicesRes.devices,
+        employees: employeesRes.employees,
       };
     },
-    [client, orgId, capabilities.canManagePolicies],
+    [client, orgId, capabilities.canManagePolicies, showSignedEvaluator],
   );
 
   const zones = catalogState.data?.zones ?? [];
   const roles = catalogState.data?.roles ?? [];
   const operationalPerms = catalogState.data?.operationalPerms ?? [];
+  const enrolledDevices = catalogState.data?.devices ?? [];
+  const employees = catalogState.data?.employees ?? [];
+
+  const effectiveEvalDevice =
+    enrolledDevices.find((d) => d.id === evalDeviceId) ?? enrolledDevices[0];
+  const effectiveEvalEmployeeId =
+    evalEmployeeId || effectiveEvalDevice?.employeeId || employees[0]?.id || '';
+  const effectiveEvalZoneId = evalZoneId || zones[0]?.id || '';
 
   function togglePostureCheck(check: PostureCheckType) {
     setDraft((d) => {
@@ -186,6 +244,53 @@ export function PoliciesModule({
       });
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSignedAccessEvaluate() {
+    if (evaluating || !effectiveEvalDevice) return;
+    setEvalOutcome(null);
+    setEvaluating(true);
+    try {
+      const { result } = await executeSignedAccessEvaluation(
+        client,
+        { getStoredDeviceKey },
+        {
+          hostname: resolvedHostname,
+          protocol: resolvedProtocol,
+          role: adminRole,
+          orgId,
+          device: effectiveEvalDevice,
+          employeeId: effectiveEvalEmployeeId,
+          zoneId: effectiveEvalZoneId,
+          action: evalAction,
+        },
+      );
+      setEvalOutcome({ kind: 'decision', response: result });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setEvalOutcome({
+          kind: 'auth_failure',
+          title: `Request Authentication / Device Signature Failure (HTTP ${err.status})`,
+          detail: `${err.message} (${err.code}).`,
+          decisionId: err.decisionId,
+        });
+      } else {
+        setEvalOutcome({
+          kind: 'auth_failure',
+          title: 'Local Key / Signing Precondition Failed',
+          detail:
+            err instanceof Error
+              ? err.message
+              : 'Unable to sign request with local ECDSA P-256 device key.',
+        });
+      }
+    } finally {
+      setEvaluating(false);
+      setDecisionsRefreshTick((n) => n + 1);
+      if (tab === 'decisions') {
+        decisionsState.reload();
+      }
     }
   }
 
@@ -267,6 +372,240 @@ export function PoliciesModule({
           feedback={bannerFeedback}
           onDismiss={() => setBannerFeedback(null)}
         />
+      )}
+
+      {showSignedEvaluator && (
+        <Panel
+          title="Zero Trust Access Evaluation (Signed PEP → PDP)"
+          description="Signs POST /api/access/evaluate with the enrolled device's non-extractable ECDSA P-256 V2 signature. Read-only decision testing only (never actuates smart locks)."
+          action={<StatusBadge label="Staging Owner Tool" tone="info" />}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSignedAccessEvaluate();
+            }}
+            noValidate
+            className="space-y-4"
+          >
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <FieldLabel label="Enrolled Device" required>
+                <select
+                  aria-label="Evaluation Enrolled Device"
+                  value={effectiveEvalDevice?.id ?? ''}
+                  onChange={(e) => {
+                    const nextDev = enrolledDevices.find(
+                      (d) => d.id === e.target.value,
+                    );
+                    setEvalDeviceId(e.target.value);
+                    if (nextDev) {
+                      setEvalEmployeeId(nextDev.employeeId);
+                    }
+                  }}
+                  disabled={enrolledDevices.length === 0 || evaluating}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                >
+                  {enrolledDevices.length === 0 ? (
+                    <option value="">No enrolled devices</option>
+                  ) : (
+                    enrolledDevices.map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        {dev.deviceName} ({dev.trustStatus})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </FieldLabel>
+
+              <FieldLabel
+                label="Associated Employee"
+                required
+                hint={
+                  effectiveEvalDevice &&
+                  effectiveEvalEmployeeId &&
+                  effectiveEvalEmployeeId !== effectiveEvalDevice.employeeId
+                    ? 'Warning: differs from selected device owner (backend will reject).'
+                    : 'Must match enrolled device owner on server.'
+                }
+              >
+                <select
+                  aria-label="Evaluation Employee"
+                  value={effectiveEvalEmployeeId}
+                  onChange={(e) => setEvalEmployeeId(e.target.value)}
+                  disabled={employees.length === 0 || evaluating}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                >
+                  {employees.length === 0 ? (
+                    <option value="">No employees loaded</option>
+                  ) : (
+                    employees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.fullName} ({emp.email})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </FieldLabel>
+
+              <FieldLabel label="Target Security Zone" required>
+                <select
+                  aria-label="Evaluation Security Zone"
+                  value={effectiveEvalZoneId}
+                  onChange={(e) => setEvalZoneId(e.target.value)}
+                  disabled={zones.length === 0 || evaluating}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                >
+                  {zones.length === 0 ? (
+                    <option value="">No zones available</option>
+                  ) : (
+                    zones.map((z) => (
+                      <option key={z.id} value={z.id}>
+                        {z.name} (L{z.sensitivityLevel})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </FieldLabel>
+
+              <FieldLabel label="Requested Action" required>
+                <select
+                  aria-label="Evaluation Requested Action"
+                  value={evalAction}
+                  onChange={(e) =>
+                    setEvalAction(e.target.value as SupportedAccessAction)
+                  }
+                  disabled={evaluating}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-500 focus:outline-none"
+                >
+                  <option value="zone:enter">zone:enter</option>
+                  <option value="zone:unlock">zone:unlock</option>
+                </select>
+              </FieldLabel>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              <p className="text-[11px] text-slate-500">
+                Canonical V2 signed request targets staging Worker environment{' '}
+                <span className="font-mono font-medium text-slate-700">
+                  production
+                </span>{' '}
+                using Cloudflare Access session + non-extractable browser key.
+              </p>
+              <button
+                type="submit"
+                disabled={
+                  evaluating ||
+                  !effectiveEvalDevice ||
+                  !effectiveEvalZoneId ||
+                  !effectiveEvalEmployeeId
+                }
+                className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {evaluating
+                  ? 'Signing & Evaluating...'
+                  : 'Run Signed Access Evaluation'}
+              </button>
+            </div>
+
+            {evalOutcome?.kind === 'auth_failure' && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900"
+              >
+                <p className="font-semibold">{evalOutcome.title}</p>
+                <p className="mt-0.5">{evalOutcome.detail}</p>
+                {evalOutcome.decisionId && (
+                  <p className="mt-1 font-mono text-[11px] opacity-85">
+                    Security Event Decision ID: {evalOutcome.decisionId}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {evalOutcome?.kind === 'decision' && (
+              <div
+                role="status"
+                className={`rounded-lg border px-4 py-3.5 text-xs ${
+                  evalOutcome.response.decision === 'ALLOW'
+                    ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                    : 'border-amber-200 bg-amber-50/70 text-amber-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">
+                      PEP → PDP Policy Decision
+                    </span>
+                    <StatusBadge
+                      label={evalOutcome.response.decision}
+                      showDot
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab('decisions')}
+                    className="rounded border border-current/25 bg-white/70 px-2.5 py-1 text-[11px] font-medium hover:bg-white"
+                  >
+                    Inspect in Decision Diagnostics →
+                  </button>
+                </div>
+
+                <dl className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider opacity-70">
+                      Decision ID
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-medium">
+                      {evalOutcome.response.decisionId}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider opacity-70">
+                      Requested Action
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-medium">
+                      {evalOutcome.response.requestedAction}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider opacity-70">
+                      Zone
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-medium">
+                      {zones.find((z) => z.id === evalOutcome.response.zoneId)
+                        ?.name ??
+                        evalOutcome.response.zoneId ??
+                        '—'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider opacity-70">
+                      Reason Code
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-medium">
+                      {evalOutcome.response.reasonCode}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider opacity-70">
+                      Evaluated At
+                    </dt>
+                    <dd className="mt-0.5 font-mono">
+                      {formatEpochTimestamp(evalOutcome.response.decidedAt)}
+                    </dd>
+                  </div>
+                </dl>
+
+                {evalOutcome.response.decision === 'DENY' && (
+                  <p className="mt-2.5 border-t border-current/15 pt-2 text-[11px] opacity-90">
+                    Existing policies require verified Cloudflare WARP posture checks (
+                    <span className="font-mono">warp_connected</span>). Without live WARP posture telemetry, an authenticated and cleanly signed evaluation rightly returns <span className="font-mono font-semibold">DENY</span>.
+                  </p>
+                )}
+              </div>
+            )}
+          </form>
+        </Panel>
       )}
 
       {createOpen && capabilities.canManagePolicies && (

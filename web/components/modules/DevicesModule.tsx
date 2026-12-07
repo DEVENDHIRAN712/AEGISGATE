@@ -1,32 +1,75 @@
 import { useState } from 'react';
+import type { MembershipRole } from '../../../shared/types/auth';
 import type { DeviceRecord, DeviceTrustStatus } from '../../../shared/types/devices';
 import type {
   DevicePostureInspectResponse,
   PostureEvaluationResponse,
 } from '../../../shared/types/posture';
+import type { EmployeeRecord } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
+import {
+  enrollStagingBrowserDevice,
+  isStagingDeviceWorkflowEligible,
+  SOFTWARE_ATTESTATION_NOTICE,
+  type DeviceKeyStoreAdapter,
+} from '../../console/deviceWorkflows';
+import { formatCreateErrorMessage } from '../../console/forms';
 import { formatEpochTimestamp, truncateMiddle } from '../../console/state';
+import {
+  bindStoredDeviceId,
+  generateAndStoreDeviceKeyPair,
+  getStoredDeviceKey,
+  signEnrollmentChallenge,
+} from '../../crypto/deviceKeys';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
   EmptyState,
   ErrorBanner,
+  FieldLabel,
+  FormFeedbackBanner,
   LoadingState,
   ModuleToolbar,
   Panel,
   StatusBadge,
+  type FormFeedback,
 } from '../ui';
+
+const INDEXED_DB_KEY_STORE: DeviceKeyStoreAdapter = {
+  generateAndStoreDeviceKeyPair,
+  getStoredDeviceKey,
+  bindStoredDeviceId,
+  signEnrollmentChallenge,
+};
 
 export function DevicesModule({
   client,
   orgId,
+  adminRole = 'read_only',
+  workflowHostname,
 }: {
   client: AegisApiClient;
   orgId: string;
+  adminRole?: MembershipRole;
+  workflowHostname?: string;
 }) {
+  const resolvedHostname =
+    workflowHostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  const showStagingEnrollment = isStagingDeviceWorkflowEligible(
+    resolvedHostname,
+    adminRole,
+  );
+
   const [statusFilter, setStatusFilter] = useState<'all' | DeviceTrustStatus>(
     'all',
   );
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState('');
+  const [deviceName, setDeviceName] = useState('');
+  const [enrolling, setEnrolling] = useState(false);
+  const [enrollFeedback, setEnrollFeedback] = useState<FormFeedback | null>(
+    null,
+  );
 
   const devicesState = useAsyncResource<{
     organizationId: string;
@@ -37,6 +80,15 @@ export function DevicesModule({
         statusFilter === 'all' ? undefined : { status: statusFilter },
       ),
     [client, orgId, statusFilter],
+  );
+
+  const activeEmployeesState = useAsyncResource<EmployeeRecord[] | null>(
+    async () => {
+      if (!showStagingEnrollment) return null;
+      const res = await client.listEmployees({ status: 'active' });
+      return res.employees;
+    },
+    [client, orgId, showStagingEnrollment],
   );
 
   const postureState = useAsyncResource<{
@@ -54,6 +106,51 @@ export function DevicesModule({
   const selectedDevice = devicesState.data?.devices.find(
     (d) => d.id === selectedDeviceId,
   );
+  const activeEmployees = activeEmployeesState.data ?? [];
+  const effectiveEmployeeId =
+    selectedEmployeeId || activeEmployees[0]?.id || '';
+
+  async function handleEnrollSubmit() {
+    if (enrolling) return;
+    setEnrollFeedback(null);
+    setEnrolling(true);
+    try {
+      const existingDevices =
+        statusFilter === 'all' && devicesState.data
+          ? devicesState.data.devices
+          : (await client.listDevices()).devices;
+
+      const { device } = await enrollStagingBrowserDevice(
+        client,
+        INDEXED_DB_KEY_STORE,
+        {
+          hostname: resolvedHostname,
+          role: adminRole,
+          orgId,
+          employeeId: effectiveEmployeeId,
+          deviceName,
+          existingDevices,
+        },
+      );
+      setDeviceName('');
+      setSelectedDeviceId(device.id);
+      setEnrollFeedback({
+        kind: 'success',
+        title: `Device enrolled: ${device.deviceName}`,
+        detail: `ID ${device.id} · Platform ${device.platform} · Fingerprint ${truncateMiddle(device.keyFingerprint, 12, 8)} bound in IndexedDB.`,
+      });
+      devicesState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setEnrollFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setEnrolling(false);
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -63,6 +160,7 @@ export function DevicesModule({
         loading={devicesState.loading}
         onRefresh={() => {
           devicesState.reload();
+          if (showStagingEnrollment) activeEmployeesState.reload();
           if (selectedDeviceId) postureState.reload();
         }}
         filters={
@@ -83,6 +181,112 @@ export function DevicesModule({
           </select>
         }
       />
+
+      {showStagingEnrollment && (
+        <Panel
+          title="Browser Device Enrollment (Staging)"
+          description="Generates a non-extractable ECDSA P-256 identity in browser IndexedDB and completes signed challenge enrollment."
+          action={<StatusBadge label="Staging Owner Tool" tone="info" />}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleEnrollSubmit();
+            }}
+            noValidate
+            className="space-y-4"
+          >
+            <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900">
+              <span className="font-semibold">Attestation Scope:</span>{' '}
+              {SOFTWARE_ATTESTATION_NOTICE}
+            </div>
+
+            {enrollFeedback && (
+              <FormFeedbackBanner
+                feedback={enrollFeedback}
+                onDismiss={() => setEnrollFeedback(null)}
+              />
+            )}
+
+            {Boolean(activeEmployeesState.error) && (
+              <ErrorBanner
+                error={activeEmployeesState.error}
+                onRetry={activeEmployeesState.reload}
+              />
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-3">
+              <FieldLabel
+                label="Active Employee"
+                required
+                hint={
+                  activeEmployees.length === 0
+                    ? 'Create or activate an employee before enrolling a device.'
+                    : 'Private key is scoped per employee in IndexedDB.'
+                }
+              >
+                <select
+                  aria-label="Enrollment Employee"
+                  value={effectiveEmployeeId}
+                  onChange={(e) => setSelectedEmployeeId(e.target.value)}
+                  disabled={activeEmployees.length === 0 || enrolling}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                >
+                  {activeEmployees.length === 0 ? (
+                    <option value="">No active employees</option>
+                  ) : (
+                    activeEmployees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.fullName} ({emp.email})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </FieldLabel>
+
+              <FieldLabel
+                label="Device Name"
+                required
+                hint="Descriptive workstation or browser label (max 100 chars)."
+              >
+                <input
+                  type="text"
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                  disabled={enrolling}
+                  placeholder="Chrome Staging Workstation"
+                  maxLength={100}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                />
+              </FieldLabel>
+
+              <FieldLabel
+                label="Platform"
+                hint="Fixed software browser key binding."
+              >
+                <input
+                  type="text"
+                  value="web_browser"
+                  readOnly
+                  className="w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-sm text-slate-600"
+                />
+              </FieldLabel>
+            </div>
+
+            <div className="flex items-center justify-end border-t border-slate-100 pt-3">
+              <button
+                type="submit"
+                disabled={enrolling || activeEmployees.length === 0}
+                className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {enrolling
+                  ? 'Enrolling Browser Keypair...'
+                  : 'Enroll Browser Device'}
+              </button>
+            </div>
+          </form>
+        </Panel>
+      )}
 
       {devicesState.error ? (
         <ErrorBanner
