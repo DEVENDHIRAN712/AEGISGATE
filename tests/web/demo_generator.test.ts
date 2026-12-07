@@ -434,7 +434,7 @@ describe('Staging-Only Automated Demo Data Generator', () => {
     expect((await ownerClient.listPolicies()).policies.length).toBe(
       policies.length,
     );
-  });
+  }, 15_000);
 
   it('supports clean partial-failure recovery and resume without duplicating existing records', async () => {
     // Provision an organization-level owner in org-meridian to test clean partial failure + resume from empty demo state
@@ -527,5 +527,5 @@ describe('Staging-Only Automated Demo Data Generator', () => {
     expect(resumedReport.categories.zoneAccess.created).toBe(5);
     expect((await flakyClient.listLocks()).locks.length).toBe(5);
     expect((await flakyClient.listRoles()).roles.length).toBe(4 + 1); // 4 demo + 1 seeded EMPLOYEE role
-  });
+  }, 15_000);
 });

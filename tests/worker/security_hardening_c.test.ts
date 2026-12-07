@@ -463,9 +463,9 @@ describe('Final Hardening C: Fresh DB Install (0001-0018), Full E1/E2 Integratio
     });
   });
 
-  it('installs cleanly from an empty D1 database across all 0001..0018 migrations with 0017 triggers and 0018 lease columns active', async () => {
+  it('installs cleanly from an empty D1 database across all 0001..0019 migrations with 0017 triggers, 0018 lease columns, and 0019 permissions active', async () => {
     expect(freshInstallObjectCount).toBe(0);
-    expect(ORDERED_MIGRATIONS).toHaveLength(18);
+    expect(ORDERED_MIGRATIONS).toHaveLength(19);
 
     const leaseCol = await typedEnv.DB.prepare(
       `SELECT name, "notnull", dflt_value FROM pragma_table_info('zones') WHERE name = 'telemetry_lease_until_ms'`,

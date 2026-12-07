@@ -131,14 +131,14 @@ const EXPECTED_TRIGGERS = [
   'prevent_lock_admin_actions_delete',
 ];
 
-describe('D1 Migration Compatibility (0001 through 0018 Upgrade & Schema Integrity)', () => {
+describe('D1 Migration Compatibility (0001 through 0019 Upgrade & Schema Integrity)', () => {
   const typedEnv = env as unknown as Env;
 
-  it('upgrades a representative pre-0015 database cleanly through 0018 while preserving existing data, triggers, indexes, and foreign keys', async () => {
-    // 1. Confirm complete manifest parity: strictly 0001..0018 with no gaps
-    expect(ORDERED_MIGRATIONS).toHaveLength(18);
+  it('upgrades a representative pre-0015 database cleanly through 0019 while preserving existing data, triggers, indexes, and foreign keys', async () => {
+    // 1. Confirm complete manifest parity: strictly 0001..0019 with no gaps
+    expect(ORDERED_MIGRATIONS).toHaveLength(19);
     expect(ORDERED_MIGRATIONS.map((m) => m.name.slice(0, 4))).toEqual(
-      Array.from({ length: 18 }, (_, idx) => String(idx + 1).padStart(4, '0')),
+      Array.from({ length: 19 }, (_, idx) => String(idx + 1).padStart(4, '0')),
     );
 
     // 2. Verify the isolated test database starts completely empty
