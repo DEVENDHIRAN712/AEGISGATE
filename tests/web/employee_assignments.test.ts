@@ -12,6 +12,7 @@ import {
   validateAssignEmployeeRoleForm,
   validateGrantZoneAccessForm,
 } from '../../web/console/forms';
+import { formatAssignmentExpirationLabel } from '../../web/console/state';
 
 const migrationModules = (
   import.meta as unknown as {
@@ -495,5 +496,144 @@ describe('Employee Role Assignment & Zone Access Grant Workflows', () => {
         accessLevel: 'entry',
       }),
     ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('handles no-expiration assignments, clears previous expirations on update, validates future/expired dates, and formats display labels accurately', async () => {
+    const adminJwt = await issueCfJwt(
+      'alice.vance@northstar.example',
+      'cf-sub-alice-001',
+    );
+    const aliceClient = createWorkerClient({
+      token: adminJwt,
+      orgId: 'org-northstar',
+    });
+
+    const empRes = await aliceClient.createEmployee({
+      email: 'expiry.audit@northstar.example',
+      fullName: 'Expiry Audit User',
+      department: 'Facilities',
+    });
+    const employeeId = empRes.employee.id;
+    const availableRoles = (await aliceClient.listRoles()).roles;
+
+    // 1. Display formatting: null -> "No expiration", future -> "Expires ... UTC", past -> "Expired ... UTC"
+    const fixedNowSec = 1796787379;
+    expect(formatAssignmentExpirationLabel(null, fixedNowSec)).toEqual({
+      text: 'No expiration',
+      isExpired: false,
+    });
+    expect(
+      formatAssignmentExpirationLabel(1796755860, fixedNowSec),
+    ).toEqual({
+      text: 'Expired 2026-12-08 18:51:00 UTC',
+      isExpired: true,
+    });
+    expect(
+      formatAssignmentExpirationLabel(1893456000, fixedNowSec),
+    ).toEqual({
+      text: 'Expires 2030-01-01 00:00:00 UTC',
+      isExpired: false,
+    });
+
+    // 2. New assignment with empty expiration field produces expiresAt: null and persists NULL
+    const noExpiryCheck = validateAssignEmployeeRoleForm(
+      { roleId: 'role-ns-emp', expiresAtIso: '' },
+      availableRoles,
+      'active',
+      'security_admin',
+    );
+    expect(noExpiryCheck).toEqual({
+      ok: true,
+      payload: { roleId: 'role-ns-emp', expiresAt: null },
+    });
+    if (!noExpiryCheck.ok) return;
+
+    const noExpiryRes = await aliceClient.assignEmployeeRole(
+      employeeId,
+      noExpiryCheck.payload,
+    );
+    expect(noExpiryRes.assignment.expiresAt).toBeNull();
+
+    const detailNoExpiry = await aliceClient.getEmployeeDetail(employeeId);
+    expect(detailNoExpiry.roles[0]).toMatchObject({
+      roleId: 'role-ns-emp',
+      expiresAt: null,
+    });
+    expect(detailNoExpiry.effectiveOperationalPermissions).toContain(
+      'zone:enter',
+    );
+
+    // 3. Future expiration conversion converts ISO/datetime string strictly into UTC Unix seconds
+    const futureDateIso = '2030-06-15T14:45:00Z';
+    const expectedFutureSec = Math.floor(Date.parse(futureDateIso) / 1000);
+    const futureCheck = validateAssignEmployeeRoleForm(
+      { roleId: 'role-ns-emp', expiresAtIso: futureDateIso },
+      availableRoles,
+      'active',
+      'security_admin',
+    );
+    expect(futureCheck).toEqual({
+      ok: true,
+      payload: { roleId: 'role-ns-emp', expiresAt: expectedFutureSec },
+    });
+    if (!futureCheck.ok) return;
+
+    const futureRes = await aliceClient.assignEmployeeRole(
+      employeeId,
+      futureCheck.payload,
+    );
+    expect(futureRes.assignment.expiresAt).toBe(expectedFutureSec);
+
+    const detailWithExpiry = await aliceClient.getEmployeeDetail(employeeId);
+    expect(detailWithExpiry.roles[0]?.expiresAt).toBe(expectedFutureSec);
+
+    // 4. Updating existing assignment with empty expiration clears previous expiration (expiresAt = null)
+    const clearCheck = validateAssignEmployeeRoleForm(
+      { roleId: 'role-ns-emp', expiresAtIso: '   ' },
+      availableRoles,
+      'active',
+      'security_admin',
+    );
+    expect(clearCheck).toEqual({
+      ok: true,
+      payload: { roleId: 'role-ns-emp', expiresAt: null },
+    });
+    if (!clearCheck.ok) return;
+
+    const clearedRes = await aliceClient.assignEmployeeRole(
+      employeeId,
+      clearCheck.payload,
+    );
+    expect(clearedRes.assignment.expiresAt).toBeNull();
+
+    const detailCleared = await aliceClient.getEmployeeDetail(employeeId);
+    expect(detailCleared.roles[0]).toMatchObject({
+      roleId: 'role-ns-emp',
+      expiresAt: null,
+    });
+    expect(
+      formatAssignmentExpirationLabel(detailCleared.roles[0]!.expiresAt).text,
+    ).toBe('No expiration');
+
+    // 5. Expired dates are rejected on both frontend validator and backend API
+    const pastSec = Math.floor(Date.now() / 1000) - 3600;
+    expect(
+      validateAssignEmployeeRoleForm(
+        {
+          roleId: 'role-ns-emp',
+          expiresAtIso: new Date(pastSec * 1000).toISOString(),
+        },
+        availableRoles,
+        'active',
+        'security_admin',
+      ).ok,
+    ).toBe(false);
+
+    await expect(
+      aliceClient.assignEmployeeRole(employeeId, {
+        roleId: 'role-ns-emp',
+        expiresAt: pastSec,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'validation_error' });
   });
 });

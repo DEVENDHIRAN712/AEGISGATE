@@ -19,7 +19,10 @@ import {
   type AssignEmployeeRoleFormDraft,
   type EmployeeFormDraft,
 } from '../../console/forms';
-import { formatEpochTimestamp } from '../../console/state';
+import {
+  formatAssignmentExpirationLabel,
+  formatEpochTimestamp,
+} from '../../console/state';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import {
   CreateActionButton,
@@ -547,26 +550,35 @@ export function EmployeesModule({
                     </p>
                   ) : (
                     <ul className="mt-2 space-y-1.5">
-                      {detailState.data.roles.map((r) => (
-                        <li
-                          key={r.roleId}
-                          className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
-                        >
-                          <div>
-                            <p className="font-medium text-slate-800">
-                              {r.roleName}
-                            </p>
-                            {r.expiresAt && (
-                              <p className="font-mono text-[11px] text-slate-500">
-                                Expires {formatEpochTimestamp(r.expiresAt)}
+                      {detailState.data.roles.map((r) => {
+                        const expiry = formatAssignmentExpirationLabel(
+                          r.expiresAt,
+                        );
+                        return (
+                          <li
+                            key={r.roleId}
+                            className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
+                          >
+                            <div>
+                              <p className="font-medium text-slate-800">
+                                {r.roleName}
                               </p>
-                            )}
-                          </div>
-                          <span className="font-mono text-slate-500">
-                            P{r.priority}
-                          </span>
-                        </li>
-                      ))}
+                              <p
+                                className={`font-mono text-[11px] ${
+                                  expiry.isExpired
+                                    ? 'text-rose-700'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {expiry.text}
+                              </p>
+                            </div>
+                            <span className="font-mono text-slate-500">
+                              P{r.priority}
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
@@ -600,25 +612,33 @@ export function EmployeesModule({
                     </p>
                   ) : (
                     <ul className="mt-2 space-y-1.5">
-                      {detailState.data.zoneAccess.map((g) => (
-                        <li
-                          key={`${g.zoneId}:${g.status}`}
-                          className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
-                        >
-                          <div>
-                            <p className="font-medium text-slate-800">
-                              {g.zoneName ?? g.zoneId}
-                            </p>
-                            <p className="font-mono text-[11px] text-slate-500">
-                              {g.accessLevel}
-                              {g.expiresAt
-                                ? ` · Expires ${formatEpochTimestamp(g.expiresAt)}`
-                                : ''}
-                            </p>
-                          </div>
-                          <StatusBadge label={g.status} />
-                        </li>
-                      ))}
+                      {detailState.data.zoneAccess.map((g) => {
+                        const expiry = formatAssignmentExpirationLabel(
+                          g.expiresAt,
+                        );
+                        return (
+                          <li
+                            key={`${g.zoneId}:${g.status}`}
+                            className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-xs"
+                          >
+                            <div>
+                              <p className="font-medium text-slate-800">
+                                {g.zoneName ?? g.zoneId}
+                              </p>
+                              <p
+                                className={`font-mono text-[11px] ${
+                                  expiry.isExpired
+                                    ? 'text-rose-700'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {g.accessLevel} · {expiry.text}
+                              </p>
+                            </div>
+                            <StatusBadge label={g.status} />
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
@@ -703,25 +723,40 @@ export function EmployeesModule({
 
                     <FieldLabel
                       label="Expiration (Optional)"
-                      hint="Converted to UTC Unix seconds."
+                      hint="Leave blank for no expiration. Selected time converts to UTC."
                       error={assignErrors.expiresAt}
                     >
-                      <input
-                        type="datetime-local"
-                        aria-label="Role Assignment Expiration"
-                        value={assignDraft.expiresAtIso}
-                        onChange={(e) =>
-                          setAssignDraft((d) => ({
-                            ...d,
-                            expiresAtIso: e.target.value,
-                          }))
-                        }
-                        disabled={
-                          assigningRole ||
-                          detailState.data.employee.status !== 'active'
-                        }
-                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="datetime-local"
+                          autoComplete="off"
+                          aria-label="Role Assignment Expiration"
+                          value={assignDraft.expiresAtIso}
+                          onChange={(e) =>
+                            setAssignDraft((d) => ({
+                              ...d,
+                              expiresAtIso: e.target.value,
+                            }))
+                          }
+                          disabled={
+                            assigningRole ||
+                            detailState.data.employee.status !== 'active'
+                          }
+                          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                        />
+                        {assignDraft.expiresAtIso && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAssignDraft((d) => ({ ...d, expiresAtIso: '' }))
+                            }
+                            disabled={assigningRole}
+                            className="shrink-0 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
                     </FieldLabel>
 
                     <button
@@ -853,25 +888,40 @@ export function EmployeesModule({
 
                     <FieldLabel
                       label="Expiration (Optional)"
-                      hint="Converted to UTC Unix seconds."
+                      hint="Leave blank for no expiration. Selected time converts to UTC."
                       error={grantErrors.expiresAt}
                     >
-                      <input
-                        type="datetime-local"
-                        aria-label="Zone Access Expiration"
-                        value={grantDraft.expiresAtIso}
-                        onChange={(e) =>
-                          setGrantDraft((d) => ({
-                            ...d,
-                            expiresAtIso: e.target.value,
-                          }))
-                        }
-                        disabled={
-                          grantingZone ||
-                          detailState.data.employee.status !== 'active'
-                        }
-                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="datetime-local"
+                          autoComplete="off"
+                          aria-label="Zone Access Expiration"
+                          value={grantDraft.expiresAtIso}
+                          onChange={(e) =>
+                            setGrantDraft((d) => ({
+                              ...d,
+                              expiresAtIso: e.target.value,
+                            }))
+                          }
+                          disabled={
+                            grantingZone ||
+                            detailState.data.employee.status !== 'active'
+                          }
+                          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                        />
+                        {grantDraft.expiresAtIso && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setGrantDraft((d) => ({ ...d, expiresAtIso: '' }))
+                            }
+                            disabled={grantingZone}
+                            className="shrink-0 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
                     </FieldLabel>
 
                     <button

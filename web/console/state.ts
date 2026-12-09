@@ -165,6 +165,25 @@ export function formatEpochTimestamp(
   return new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
+export function formatAssignmentExpirationLabel(
+  expiresAt: number | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): { text: string; isExpired: boolean } {
+  if (expiresAt === null || expiresAt === undefined) {
+    return { text: 'No expiration', isExpired: false };
+  }
+  if (expiresAt <= nowSec) {
+    return {
+      text: `Expired ${formatEpochTimestamp(expiresAt)}`,
+      isExpired: true,
+    };
+  }
+  return {
+    text: `Expires ${formatEpochTimestamp(expiresAt)}`,
+    isExpired: false,
+  };
+}
+
 export function truncateMiddle(
   value: string | null | undefined,
   head = 8,
