@@ -10,6 +10,7 @@ import {
   assertCanAssignOperationalRole,
   authorize,
 } from '../auth/authorize';
+import { verifyCloudflareAccessJwt } from '../auth/cfAccess';
 import { AuthError } from '../auth/jwt';
 import type { AuthMiddlewareOptions } from '../auth/middleware';
 import type { Env } from '../env';
@@ -17,6 +18,7 @@ import {
   HttpError,
   optionalString,
   parseJsonBody,
+  readBoundedBodyText,
   requireNonEmptyString,
 } from '../utils/http';
 
@@ -265,6 +267,20 @@ export async function handleGetEmployee(
     }),
   );
 
+  const extRes = await env.DB.prepare(
+    `SELECT id, external_issuer, external_subject, created_at
+     FROM employee_external_identities
+     WHERE org_id = ? AND employee_id = ?
+     ORDER BY created_at DESC`,
+  )
+    .bind(organization.id, employeeId)
+    .all<{
+      id: string;
+      external_issuer: string;
+      external_subject: string;
+      created_at: number;
+    }>();
+
   const detail: EmployeeDetailResponse = {
     employee: mapEmployee(row),
     roles: (rolesRes.results ?? []).map((r) => ({
@@ -275,6 +291,12 @@ export async function handleGetEmployee(
     })),
     effectiveOperationalPermissions: effectivePermissions,
     zoneAccess,
+    externalIdentities: (extRes.results ?? []).map((ext) => ({
+      id: ext.id,
+      externalIssuer: ext.external_issuer,
+      externalSubject: ext.external_subject,
+      createdAt: ext.created_at,
+    })),
   };
 
   return Response.json(detail, { status: 200 });
@@ -560,15 +582,79 @@ export async function handleBindEmployeeIdentity(
     'employees:manage',
     authOptions,
   );
-  const body = await parseJsonBody(request);
-  const externalIssuer = requireNonEmptyString(body, 'externalIssuer', 256);
-  const externalSubject = requireNonEmptyString(body, 'externalSubject', 256);
+  if (organization.role !== 'organization_owner') {
+    throw new AuthError(
+      403,
+      'privilege_escalation_denied',
+      'Only organization_owner may bind Cloudflare Access identities to employees',
+    );
+  }
+
+  const cfAssertion = request.headers.get('Cf-Access-Jwt-Assertion')?.trim();
+  if (!cfAssertion) {
+    throw new AuthError(
+      401,
+      'missing_token',
+      'Server-injected Cf-Access-Jwt-Assertion header is required',
+    );
+  }
+
+  const claims = await verifyCloudflareAccessJwt(cfAssertion, {
+    teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+    audience: env.CF_ACCESS_AUD,
+    fetcher: authOptions?.fetcher,
+    nowMs: authOptions?.nowMs,
+  });
+
+  let body: Record<string, unknown> = {};
+  const rawBody = await readBoundedBodyText(request);
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON');
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new HttpError(
+        400,
+        'validation_error',
+        'Request body must be a JSON object',
+      );
+    }
+    body = parsed as Record<string, unknown>;
+  }
+
+  if (
+    body.externalIssuer !== undefined ||
+    body.externalSubject !== undefined ||
+    body.issuer !== undefined ||
+    body.subject !== undefined
+  ) {
+    throw new HttpError(
+      400,
+      'validation_error',
+      'Client-supplied issuer or subject values are not permitted; identity claims are derived strictly from verified Cloudflare Access JWTs',
+    );
+  }
+
+  let confirmEmailMismatch = false;
+  if (body.confirmEmailMismatch !== undefined) {
+    if (typeof body.confirmEmailMismatch !== 'boolean') {
+      throw new HttpError(
+        400,
+        'validation_error',
+        'confirmEmailMismatch must be a boolean',
+      );
+    }
+    confirmEmailMismatch = body.confirmEmailMismatch;
+  }
 
   const emp = await env.DB.prepare(
-    'SELECT id FROM employees WHERE id = ? AND org_id = ? LIMIT 1',
+    'SELECT id, email, status FROM employees WHERE id = ? AND org_id = ? LIMIT 1',
   )
     .bind(employeeId, organization.id)
-    .first<{ id: string }>();
+    .first<{ id: string; email: string; status: EmployeeStatus }>();
 
   if (!emp) {
     throw new HttpError(
@@ -577,6 +663,33 @@ export async function handleBindEmployeeIdentity(
       'Employee not found in active organization',
     );
   }
+  if (emp.status !== 'active') {
+    throw new AuthError(
+      403,
+      'employee_inactive',
+      'Cannot bind Cloudflare Access identity to an inactive employee',
+    );
+  }
+
+  const cloudflareEmail = claims.email;
+  const employeeEmail = emp.email.trim().toLowerCase();
+  const emailMatched = cloudflareEmail === employeeEmail;
+
+  if (!emailMatched && !confirmEmailMismatch) {
+    return Response.json(
+      {
+        error:
+          'Verified Cloudflare Access email differs from employee directory email; explicit owner confirmation is required',
+        code: 'email_mismatch_confirmation_required',
+        cloudflareEmail,
+        employeeEmail,
+      },
+      { status: 409 },
+    );
+  }
+
+  const externalIssuer = claims.iss;
+  const externalSubject = claims.sub;
 
   const conflicting = await env.DB.prepare(
     `SELECT employee_id FROM employee_external_identities
@@ -590,7 +703,7 @@ export async function handleBindEmployeeIdentity(
     throw new HttpError(
       409,
       'external_identity_conflict',
-      'External (issuer, subject) identity is already bound to another employee in the organization',
+      'Verified Cloudflare Access identity is already bound to another employee in the organization',
     );
   }
 
@@ -612,6 +725,9 @@ export async function handleBindEmployeeIdentity(
       employeeId,
       externalIssuer,
       externalSubject,
+      verifiedEmail: cloudflareEmail,
+      employeeEmail,
+      emailMatched,
     },
     { status: 200 },
   );

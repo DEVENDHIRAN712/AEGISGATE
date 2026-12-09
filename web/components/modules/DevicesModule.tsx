@@ -5,9 +5,10 @@ import type {
   DevicePostureInspectResponse,
   PostureEvaluationResponse,
 } from '../../../shared/types/posture';
-import type { EmployeeRecord } from '../../../shared/types/rbac';
+import type { EmployeeDetailResponse, EmployeeRecord } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
 import {
+  bindDeviceCloudflareWarpId,
   enrollStagingBrowserDevice,
   isStagingDeviceWorkflowEligible,
   SOFTWARE_ATTESTATION_NOTICE,
@@ -45,11 +46,13 @@ export function DevicesModule({
   client,
   orgId,
   adminRole = 'read_only',
+  adminEmail,
   workflowHostname,
 }: {
   client: AegisApiClient;
   orgId: string;
   adminRole?: MembershipRole;
+  adminEmail?: string;
   workflowHostname?: string;
 }) {
   const resolvedHostname =
@@ -70,6 +73,11 @@ export function DevicesModule({
   const [enrollFeedback, setEnrollFeedback] = useState<FormFeedback | null>(
     null,
   );
+
+  const [warpDeviceId, setWarpDeviceId] = useState('');
+  const [cfWarpInput, setCfWarpInput] = useState('');
+  const [bindingWarp, setBindingWarp] = useState(false);
+  const [warpFeedback, setWarpFeedback] = useState<FormFeedback | null>(null);
 
   const devicesState = useAsyncResource<{
     organizationId: string;
@@ -109,6 +117,53 @@ export function DevicesModule({
   const activeEmployees = activeEmployeesState.data ?? [];
   const effectiveEmployeeId =
     selectedEmployeeId || activeEmployees[0]?.id || '';
+
+  const allEnrolledDevices = devicesState.data?.devices ?? [];
+  const effectiveWarpDevice =
+    allEnrolledDevices.find((d) => d.id === warpDeviceId) ??
+    allEnrolledDevices.find((d) => d.trustStatus !== 'revoked') ??
+    allEnrolledDevices[0] ??
+    null;
+
+  const warpEmployeeDetailState = useAsyncResource<EmployeeDetailResponse | null>(
+    () =>
+      showStagingEnrollment && effectiveWarpDevice
+        ? client.getEmployeeDetail(effectiveWarpDevice.employeeId)
+        : Promise.resolve(null),
+    [client, orgId, showStagingEnrollment, effectiveWarpDevice?.employeeId],
+  );
+
+  async function handleWarpBindSubmit() {
+    if (bindingWarp || !effectiveWarpDevice) return;
+    setWarpFeedback(null);
+    setBindingWarp(true);
+    try {
+      const res = await bindDeviceCloudflareWarpId(client, {
+        hostname: resolvedHostname,
+        role: adminRole,
+        device: effectiveWarpDevice,
+        cfDeviceId: cfWarpInput,
+      });
+      setCfWarpInput('');
+      setSelectedDeviceId(res.device.id);
+      setWarpFeedback({
+        kind: 'success',
+        title: `Cloudflare WARP device bound to ${res.device.deviceName}`,
+        detail: `WARP Device ID ${res.device.cfDeviceId} · Identity ${res.device.cfIdentityIssuer ?? '—'} (${res.device.cfIdentitySubject ?? '—'}).`,
+      });
+      devicesState.reload();
+      if (selectedDeviceId === res.device.id) postureState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setWarpFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setBindingWarp(false);
+    }
+  }
 
   async function handleEnrollSubmit() {
     if (enrolling) return;
@@ -160,7 +215,10 @@ export function DevicesModule({
         loading={devicesState.loading}
         onRefresh={() => {
           devicesState.reload();
-          if (showStagingEnrollment) activeEmployeesState.reload();
+          if (showStagingEnrollment) {
+            activeEmployeesState.reload();
+            warpEmployeeDetailState.reload();
+          }
           if (selectedDeviceId) postureState.reload();
         }}
         filters={
@@ -282,6 +340,138 @@ export function DevicesModule({
                 {enrolling
                   ? 'Enrolling Browser Keypair...'
                   : 'Enroll Browser Device'}
+              </button>
+            </div>
+          </form>
+        </Panel>
+      )}
+
+      {showStagingEnrollment && (
+        <Panel
+          title="Cloudflare WARP Device Binding (Staging)"
+          description="Binds a verified Cloudflare WARP Device ID to an enrolled browser device after verifying your Cloudflare Access JWT against the associated employee."
+          action={<StatusBadge label="Staging Owner Tool" tone="info" />}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleWarpBindSubmit();
+            }}
+            noValidate
+            className="space-y-4"
+          >
+            {warpFeedback && (
+              <FormFeedbackBanner
+                feedback={warpFeedback}
+                onDismiss={() => setWarpFeedback(null)}
+              />
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <FieldLabel label="AEGISGATE Browser Device" required>
+                <select
+                  aria-label="WARP Binding Target Device"
+                  value={effectiveWarpDevice?.id ?? ''}
+                  onChange={(e) => {
+                    setWarpDeviceId(e.target.value);
+                    setWarpFeedback(null);
+                  }}
+                  disabled={allEnrolledDevices.length === 0 || bindingWarp}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                >
+                  {allEnrolledDevices.length === 0 ? (
+                    <option value="">No enrolled devices</option>
+                  ) : (
+                    allEnrolledDevices.map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        {dev.deviceName} ({dev.trustStatus})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </FieldLabel>
+
+              <FieldLabel
+                label="Associated Employee & Identity"
+                hint={
+                  warpEmployeeDetailState.loading
+                    ? 'Checking bound identity...'
+                    : warpEmployeeDetailState.data
+                      ? (warpEmployeeDetailState.data.externalIdentities?.length ??
+                          0) > 0
+                        ? 'Cloudflare Access identity bound'
+                        : 'Bind employee identity in Employees module first'
+                      : undefined
+                }
+              >
+                <input
+                  type="text"
+                  readOnly
+                  value={
+                    warpEmployeeDetailState.data
+                      ? `${warpEmployeeDetailState.data.employee.fullName} (${warpEmployeeDetailState.data.employee.email})`
+                      : effectiveWarpDevice?.employeeId ?? '—'
+                  }
+                  className="w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700"
+                />
+              </FieldLabel>
+
+              <FieldLabel label="Current Binding Status">
+                <div className="flex h-[34px] items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 text-xs">
+                  <StatusBadge
+                    label={effectiveWarpDevice?.cfDeviceId ? 'Bound' : 'Unbound'}
+                    tone={effectiveWarpDevice?.cfDeviceId ? 'success' : 'neutral'}
+                    showDot
+                  />
+                  <span className="truncate font-mono text-[11px] text-slate-600">
+                    {effectiveWarpDevice?.cfDeviceId ?? 'No WARP ID'}
+                  </span>
+                </div>
+              </FieldLabel>
+
+              <FieldLabel
+                label="Cloudflare WARP Device ID"
+                required
+                hint="Exact WARP registration Device ID (e.g. from warp-cli settings)."
+              >
+                <input
+                  type="text"
+                  aria-label="Cloudflare WARP Device ID"
+                  value={cfWarpInput}
+                  onChange={(e) => setCfWarpInput(e.target.value)}
+                  disabled={
+                    bindingWarp ||
+                    !effectiveWarpDevice ||
+                    effectiveWarpDevice.trustStatus === 'revoked'
+                  }
+                  placeholder="01a2591e-ff31-1985-877a-7d2214be199a"
+                  maxLength={128}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-500 focus:outline-none disabled:bg-slate-100"
+                />
+              </FieldLabel>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              <p className="text-[11px] text-slate-500">
+                Cloudflare Identity:{' '}
+                <span className="font-mono font-medium text-slate-700">
+                  {adminEmail ?? 'Verified server edge JWT'}
+                </span>
+                {' · '}Requires employee identity binding + non-revoked device.
+              </p>
+              <button
+                type="submit"
+                disabled={
+                  bindingWarp ||
+                  !effectiveWarpDevice ||
+                  effectiveWarpDevice.trustStatus === 'revoked' ||
+                  !cfWarpInput.trim()
+                }
+                className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {bindingWarp
+                  ? 'Verifying & Binding WARP ID...'
+                  : 'Bind Cloudflare WARP Device'}
               </button>
             </div>
           </form>

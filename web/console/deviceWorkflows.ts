@@ -7,7 +7,10 @@ import type {
   EcP256PublicJwk,
 } from '../../shared/types/devices';
 import type { AccessEnforcementResponse } from '../../shared/types/policy';
-import type { AegisApiClient } from '../api/client';
+import type {
+  AegisApiClient,
+  BindEmployeeIdentityResult,
+} from '../api/client';
 import {
   isStagingDemoEligible,
   STAGING_DEMO_HOSTNAME,
@@ -335,4 +338,69 @@ export async function executeSignedAccessEvaluation(
     signedHeaders,
     rawBodyText,
   };
+}
+
+export const CF_WARP_DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$/;
+
+export function validateCfWarpDeviceId(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (!trimmed) {
+    throw new Error('Enter the real Cloudflare WARP Device ID to bind.');
+  }
+  if (!CF_WARP_DEVICE_ID_PATTERN.test(trimmed)) {
+    throw new Error(
+      'Invalid Cloudflare WARP Device ID format (expected 3–128 alphanumeric/UUID characters without whitespace).',
+    );
+  }
+  return trimmed;
+}
+
+export async function bindEmployeeCurrentCloudflareIdentity(
+  client: AegisApiClient,
+  options: {
+    hostname: string | null | undefined;
+    role: MembershipRole;
+    employeeId: string;
+    confirmEmailMismatch?: boolean;
+  },
+): Promise<BindEmployeeIdentityResult> {
+  if (!isStagingDeviceWorkflowEligible(options.hostname, options.role)) {
+    throw new Error(
+      `Cloudflare Access identity binding is restricted to ${STAGING_DEMO_HOSTNAME} and organization_owner role.`,
+    );
+  }
+  if (!options.employeeId.trim()) {
+    throw new Error('Select an active employee to bind.');
+  }
+  return client.bindEmployeeIdentity(options.employeeId, {
+    confirmEmailMismatch: Boolean(options.confirmEmailMismatch),
+  });
+}
+
+export async function bindDeviceCloudflareWarpId(
+  client: AegisApiClient,
+  options: {
+    hostname: string | null | undefined;
+    role: MembershipRole;
+    device: DeviceRecord;
+    cfDeviceId: string;
+  },
+): Promise<{ device: DeviceRecord }> {
+  if (!isStagingDeviceWorkflowEligible(options.hostname, options.role)) {
+    throw new Error(
+      `Cloudflare WARP device binding is restricted to ${STAGING_DEMO_HOSTNAME} and organization_owner role.`,
+    );
+  }
+  if (!options.device?.id) {
+    throw new Error('Select an enrolled AEGISGATE device to bind.');
+  }
+  if (options.device.trustStatus === 'revoked') {
+    throw new Error(
+      `Device '${options.device.deviceName}' (${options.device.id}) is revoked and cannot be bound to a Cloudflare WARP Device ID.`,
+    );
+  }
+  const validatedCfDeviceId = validateCfWarpDeviceId(options.cfDeviceId);
+  return client.bindCloudflareDevice(options.device.id, {
+    cfDeviceId: validatedCfDeviceId,
+  });
 }

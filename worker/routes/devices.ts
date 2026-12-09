@@ -656,6 +656,8 @@ export async function handleVerifySignedDeviceRequest(
   return Response.json(payload, { status: 200 });
 }
 
+const CF_DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$/;
+
 export async function handleBindCloudflareDevice(
   request: Request,
   env: Env,
@@ -668,20 +670,67 @@ export async function handleBindCloudflareDevice(
     'devices:manage',
     authOptions,
   );
+  if (organization.role !== 'organization_owner') {
+    throw new AuthError(
+      403,
+      'privilege_escalation_denied',
+      'Only organization_owner may bind Cloudflare WARP device IDs',
+    );
+  }
+
+  const cfAssertion = request.headers.get('Cf-Access-Jwt-Assertion')?.trim();
+  if (!cfAssertion) {
+    throw new AuthError(
+      401,
+      'missing_token',
+      'Server-injected Cf-Access-Jwt-Assertion header is required',
+    );
+  }
+
+  const claims = await verifyCloudflareAccessJwt(cfAssertion, {
+    teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+    audience: env.CF_ACCESS_AUD,
+    fetcher: authOptions?.fetcher,
+    nowMs: authOptions?.nowMs,
+  });
+
   const body = await parseJsonBody(request);
+  if (
+    body.deviceAccessJwt !== undefined ||
+    body.cfIdentityIssuer !== undefined ||
+    body.cfIdentitySubject !== undefined
+  ) {
+    throw new HttpError(
+      400,
+      'validation_error',
+      'Client-supplied identity tokens or claims are not permitted; binding relies strictly on verified server Cloudflare Access identity',
+    );
+  }
+
   const cfDeviceId = requireNonEmptyString(body, 'cfDeviceId', 128);
-  const deviceAccessJwt =
-    optionalString(body, 'deviceAccessJwt', 8192) ??
-    request.headers.get('X-Device-Access-Jwt')?.trim();
+  if (!CF_DEVICE_ID_PATTERN.test(cfDeviceId)) {
+    throw new HttpError(
+      400,
+      'validation_error',
+      'Invalid Cloudflare WARP device ID format',
+    );
+  }
 
   const existing = await env.DB.prepare(
-    `SELECT id, employee_id, trust_status
+    `SELECT id, employee_id, cf_device_id, cf_identity_issuer, cf_identity_subject, trust_status
      FROM devices
      WHERE id = ? AND org_id = ?
      LIMIT 1`,
   )
     .bind(deviceId, organization.id)
-    .first<{ id: string; employee_id: string; trust_status: DeviceTrustStatus }>();
+    .first<{
+      id: string;
+      employee_id: string;
+      cf_device_id: string | null;
+      cf_identity_issuer: string | null;
+      cf_identity_subject: string | null;
+      trust_status: DeviceTrustStatus;
+    }>();
 
   if (!existing) {
     throw new HttpError(
@@ -698,6 +747,22 @@ export async function handleBindCloudflareDevice(
     );
   }
 
+  const boundEmp = await env.DB.prepare(
+    `SELECT id FROM employee_external_identities
+     WHERE org_id = ? AND employee_id = ? AND external_issuer = ? AND external_subject = ?
+     LIMIT 1`,
+  )
+    .bind(organization.id, existing.employee_id, claims.iss, claims.sub)
+    .first<{ id: string }>();
+
+  if (!boundEmp) {
+    throw new AuthError(
+      403,
+      'device_employee_identity_mismatch',
+      'Verified Cloudflare Access identity is not bound to the employee associated with this device',
+    );
+  }
+
   const conflict = await env.DB.prepare(
     'SELECT id FROM devices WHERE org_id = ? AND cf_device_id = ? AND id != ? LIMIT 1',
   )
@@ -711,48 +776,30 @@ export async function handleBindCloudflareDevice(
     );
   }
 
-  let cfIdentityIssuer: string | null = null;
-  let cfIdentitySubject: string | null = null;
+  if (existing.cf_device_id !== null && existing.cf_device_id !== cfDeviceId) {
+    throw new HttpError(
+      409,
+      'cf_device_already_bound',
+      'This device is already bound to a different Cloudflare WARP device ID',
+    );
+  }
 
-  if (deviceAccessJwt) {
-    const claims = await verifyCloudflareAccessJwt(deviceAccessJwt, {
-      teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
-      audience: env.CF_ACCESS_AUD,
-      fetcher: authOptions?.fetcher,
-      nowMs: authOptions?.nowMs,
-    });
-    const boundEmp = await env.DB.prepare(
-      `SELECT id FROM employee_external_identities
-       WHERE org_id = ? AND employee_id = ? AND external_issuer = ? AND external_subject = ?
-       LIMIT 1`,
-    )
-      .bind(organization.id, existing.employee_id, claims.iss, claims.sub)
-      .first<{ id: string }>();
-    if (!boundEmp) {
-      throw new AuthError(
-        403,
-        'device_employee_identity_mismatch',
-        'Verified Cloudflare Access identity does not match the device employee binding',
-      );
-    }
-    cfIdentityIssuer = claims.iss;
-    cfIdentitySubject = claims.sub;
+  if (
+    existing.cf_device_id === cfDeviceId &&
+    existing.cf_identity_issuer === claims.iss &&
+    existing.cf_identity_subject === claims.sub
+  ) {
+    return handleGetDevice(request, env, deviceId, authOptions);
   }
 
   await env.DB.prepare(
     `UPDATE devices
      SET cf_device_id = ?,
-         cf_identity_issuer = COALESCE(?, cf_identity_issuer),
-         cf_identity_subject = COALESCE(?, cf_identity_subject)
+         cf_identity_issuer = ?,
+         cf_identity_subject = ?
      WHERE id = ? AND org_id = ?`,
   )
-    .bind(
-      cfDeviceId,
-      cfIdentityIssuer,
-      cfIdentitySubject,
-      deviceId,
-      organization.id,
-    )
+    .bind(cfDeviceId, claims.iss, claims.sub, deviceId, organization.id)
     .run();
 
   return handleGetDevice(request, env, deviceId, authOptions);

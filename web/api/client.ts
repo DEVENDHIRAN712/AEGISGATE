@@ -157,6 +157,29 @@ export interface CompleteDeviceEnrollmentInput {
   signature: string;
 }
 
+export type BindEmployeeIdentityResult =
+  | {
+      status: 'bound';
+      bound: true;
+      orgId: string;
+      employeeId: string;
+      externalIssuer: string;
+      externalSubject: string;
+      verifiedEmail: string;
+      employeeEmail: string;
+      emailMatched: boolean;
+    }
+  | {
+      status: 'confirmation_required';
+      cloudflareEmail: string;
+      employeeEmail: string;
+      message: string;
+    };
+
+export interface BindCloudflareDeviceInput {
+  cfDeviceId: string;
+}
+
 function isValidPolicyDenyResponse(parsed: unknown): boolean {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return false;
@@ -167,6 +190,24 @@ function isValidPolicyDenyResponse(parsed: unknown): boolean {
     typeof candidate.decisionId === 'string' &&
     candidate.decisionId.trim().length > 0 &&
     !('error' in candidate)
+  );
+}
+
+function isEmailMismatchConfirmationResponse(parsed: unknown): parsed is {
+  code: 'email_mismatch_confirmation_required';
+  error: string;
+  cloudflareEmail: string;
+  employeeEmail: string;
+} {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const obj = parsed as Record<string, unknown>;
+  return (
+    obj.code === 'email_mismatch_confirmation_required' &&
+    typeof obj.cloudflareEmail === 'string' &&
+    typeof obj.employeeEmail === 'string' &&
+    typeof obj.error === 'string'
   );
 }
 
@@ -215,6 +256,7 @@ export class AegisApiClient {
       orgId?: string | null;
       allowDegraded503?: boolean;
       allowPolicyDeny403?: boolean;
+      allowEmailMismatch409?: boolean;
     } = {},
   ): Promise<T> {
     const method = options.method ?? 'GET';
@@ -278,6 +320,19 @@ export class AegisApiClient {
       isValidPolicyDenyResponse(parsed)
     ) {
       return parsed as T;
+    }
+
+    if (
+      options.allowEmailMismatch409 &&
+      res.status === 409 &&
+      isEmailMismatchConfirmationResponse(parsed)
+    ) {
+      return {
+        status: 'confirmation_required',
+        cloudflareEmail: parsed.cloudflareEmail,
+        employeeEmail: parsed.employeeEmail,
+        message: parsed.error,
+      } as T;
     }
 
     if (!res.ok) {
@@ -362,6 +417,35 @@ export class AegisApiClient {
         body: input,
       },
     );
+  }
+
+  async bindEmployeeIdentity(
+    employeeId: string,
+    options: { confirmEmailMismatch?: boolean } = {},
+  ): Promise<BindEmployeeIdentityResult> {
+    const res = await this.requestJson<
+      | (Omit<
+          Extract<BindEmployeeIdentityResult, { status: 'bound' }>,
+          'status'
+        > & { status?: 'bound' })
+      | Extract<BindEmployeeIdentityResult, { status: 'confirmation_required' }>
+    >(`/api/employees/${encodeURIComponent(employeeId)}/identity`, {
+      method: 'POST',
+      body: {
+        confirmEmailMismatch: Boolean(options.confirmEmailMismatch),
+      },
+      allowEmailMismatch409: true,
+    });
+    if ('status' in res && res.status === 'confirmation_required') {
+      return res;
+    }
+    return {
+      ...(res as Omit<
+        Extract<BindEmployeeIdentityResult, { status: 'bound' }>,
+        'status'
+      >),
+      status: 'bound',
+    };
   }
 
   listZones(): Promise<{ organizationId: string; zones: ZoneRecord[] }> {
@@ -467,6 +551,19 @@ export class AegisApiClient {
       method: 'POST',
       body: input,
     });
+  }
+
+  bindCloudflareDevice(
+    deviceId: string,
+    input: BindCloudflareDeviceInput,
+  ): Promise<{ device: DeviceRecord }> {
+    return this.requestJson(
+      `/api/devices/${encodeURIComponent(deviceId)}/cloudflare-binding`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
   }
 
   evaluateAccess(options: {

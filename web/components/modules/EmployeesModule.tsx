@@ -10,6 +10,10 @@ import type {
 } from '../../../shared/types/rbac';
 import type { AegisApiClient } from '../../api/client';
 import {
+  bindEmployeeCurrentCloudflareIdentity,
+  isStagingDeviceWorkflowEligible,
+} from '../../console/deviceWorkflows';
+import {
   formatCreateErrorMessage,
   getAdminCapabilities,
   isPrivilegedOperationalRole,
@@ -66,11 +70,22 @@ export function EmployeesModule({
   client,
   orgId,
   adminRole = 'read_only',
+  adminEmail,
+  workflowHostname,
 }: {
   client: AegisApiClient;
   orgId: string;
   adminRole?: MembershipRole;
+  adminEmail?: string;
+  workflowHostname?: string;
 }) {
+  const resolvedHostname =
+    workflowHostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  const showIdentityBinding = isStagingDeviceWorkflowEligible(
+    resolvedHostname,
+    adminRole,
+  );
   const capabilities = getAdminCapabilities(adminRole);
   const [statusFilter, setStatusFilter] = useState<'all' | EmployeeStatus>(
     'all',
@@ -102,6 +117,17 @@ export function EmployeesModule({
   const [grantFeedback, setGrantFeedback] = useState<FormFeedback | null>(null);
   const [grantingZone, setGrantingZone] = useState(false);
 
+  const [identityConfirmMismatch, setIdentityConfirmMismatch] = useState(false);
+  const [serverMismatchPrompt, setServerMismatchPrompt] = useState<{
+    cloudflareEmail: string;
+    employeeEmail: string;
+    message: string;
+  } | null>(null);
+  const [identityFeedback, setIdentityFeedback] = useState<FormFeedback | null>(
+    null,
+  );
+  const [bindingIdentity, setBindingIdentity] = useState(false);
+
   function selectEmployee(nextId: string | null) {
     setSelectedId(nextId);
     setAssignDraft(INITIAL_ASSIGN_ROLE_DRAFT);
@@ -110,6 +136,9 @@ export function EmployeesModule({
     setGrantDraft(INITIAL_ZONE_GRANT_DRAFT);
     setGrantErrors({});
     setGrantFeedback(null);
+    setIdentityConfirmMismatch(false);
+    setServerMismatchPrompt(null);
+    setIdentityFeedback(null);
   }
 
   const listState = useAsyncResource<{
@@ -300,6 +329,74 @@ export function EmployeesModule({
       });
     } finally {
       setGrantingZone(false);
+    }
+  }
+
+  async function handleBindIdentitySubmit() {
+    if (bindingIdentity || !detailState.data) return;
+    const emp = detailState.data.employee;
+    if (emp.status !== 'active') return;
+
+    const normalizedAdminEmail = adminEmail?.trim().toLowerCase() ?? '';
+    const normalizedEmpEmail = emp.email.trim().toLowerCase();
+    const uiDetectedMismatch =
+      normalizedAdminEmail !== '' &&
+      normalizedAdminEmail !== normalizedEmpEmail;
+
+    if (
+      (uiDetectedMismatch || serverMismatchPrompt !== null) &&
+      !identityConfirmMismatch
+    ) {
+      setIdentityFeedback({
+        kind: 'warning',
+        title: 'Explicit email mismatch confirmation required',
+        detail:
+          'Confirm both the verified Cloudflare Access email and the employee directory email below before binding.',
+      });
+      return;
+    }
+
+    setIdentityFeedback(null);
+    setBindingIdentity(true);
+    try {
+      const res = await bindEmployeeCurrentCloudflareIdentity(client, {
+        hostname: resolvedHostname,
+        role: adminRole,
+        employeeId: emp.id,
+        confirmEmailMismatch: identityConfirmMismatch,
+      });
+
+      if (res.status === 'confirmation_required') {
+        setServerMismatchPrompt({
+          cloudflareEmail: res.cloudflareEmail,
+          employeeEmail: res.employeeEmail,
+          message: res.message,
+        });
+        setIdentityFeedback({
+          kind: 'warning',
+          title: 'Cloudflare email differs from employee directory email',
+          detail: `Verified Cloudflare email (${res.cloudflareEmail}) does not match ${res.employeeEmail}. Confirm both emails below to bind.`,
+        });
+        return;
+      }
+
+      setServerMismatchPrompt(null);
+      setIdentityConfirmMismatch(false);
+      setIdentityFeedback({
+        kind: 'success',
+        title: `Cloudflare Access identity bound to ${emp.fullName}`,
+        detail: `Verified email ${res.verifiedEmail} · Issuer ${res.externalIssuer} · Subject ${res.externalSubject}.`,
+      });
+      detailState.reload();
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setIdentityFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setBindingIdentity(false);
     }
   }
 
@@ -940,6 +1037,174 @@ export function EmployeesModule({
                     </button>
                   </form>
                 )}
+
+                <div className="space-y-3 border-t border-slate-200 pt-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                      Cloudflare Access Identity
+                    </h3>
+                    <StatusBadge
+                      label={
+                        (detailState.data.externalIdentities?.length ?? 0) > 0
+                          ? 'Bound'
+                          : 'Unbound'
+                      }
+                      tone={
+                        (detailState.data.externalIdentities?.length ?? 0) > 0
+                          ? 'success'
+                          : 'neutral'
+                      }
+                      showDot
+                    />
+                  </div>
+
+                  {!detailState.data.externalIdentities ||
+                  detailState.data.externalIdentities.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No Cloudflare Access external identity is bound to this
+                      employee.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {detailState.data.externalIdentities.map((ext) => (
+                        <li
+                          key={ext.id}
+                          className="rounded border border-slate-100 bg-slate-50 px-2.5 py-2 text-xs"
+                        >
+                          <p className="font-mono text-[11px] font-medium text-slate-800 break-all">
+                            {ext.externalIssuer}
+                          </p>
+                          <p className="mt-0.5 font-mono text-[11px] text-slate-500 break-all">
+                            sub: {ext.externalSubject}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {showIdentityBinding &&
+                    (() => {
+                      const emp = detailState.data.employee;
+                      const cfEmailDisplay =
+                        serverMismatchPrompt?.cloudflareEmail ??
+                        adminEmail?.trim().toLowerCase() ??
+                        '';
+                      const empEmailDisplay =
+                        serverMismatchPrompt?.employeeEmail ??
+                        emp.email.trim().toLowerCase();
+                      const needsEmailConfirmation =
+                        serverMismatchPrompt !== null ||
+                        (cfEmailDisplay !== '' &&
+                          cfEmailDisplay !== empEmailDisplay);
+
+                      return (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleBindIdentitySubmit();
+                          }}
+                          noValidate
+                          className="space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-800">
+                              Bind Current Session Identity (Staging Owner)
+                            </span>
+                            <StatusBadge label="Staging Owner" tone="info" />
+                          </div>
+
+                          <dl className="space-y-1 text-[11px]">
+                            <div className="flex justify-between gap-2">
+                              <dt className="text-slate-500">
+                                Cloudflare Email:
+                              </dt>
+                              <dd className="font-mono font-medium text-slate-900">
+                                {cfEmailDisplay || 'Verified on server via edge JWT'}
+                              </dd>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <dt className="text-slate-500">
+                                Employee Directory Email:
+                              </dt>
+                              <dd className="font-mono font-medium text-slate-900">
+                                {empEmailDisplay}
+                              </dd>
+                            </div>
+                          </dl>
+
+                          {emp.status !== 'active' && (
+                            <p className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                              Cannot bind Cloudflare Access identity while employee
+                              status is{' '}
+                              <span className="font-mono font-medium">
+                                {emp.status}
+                              </span>
+                              .
+                            </p>
+                          )}
+
+                          {needsEmailConfirmation && emp.status === 'active' && (
+                            <div className="space-y-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-950">
+                              <p className="font-semibold">
+                                Email Difference Confirmation Required
+                              </p>
+                              <p className="text-[11px]">
+                                Verified Cloudflare email{' '}
+                                <span className="font-mono font-semibold">
+                                  {cfEmailDisplay}
+                                </span>{' '}
+                                differs from employee directory email{' '}
+                                <span className="font-mono font-semibold">
+                                  {empEmailDisplay}
+                                </span>
+                                . Issuer and subject will still be verified from
+                                your edge Cloudflare Access JWT on the server.
+                              </p>
+                              <label className="flex items-start gap-2 text-[11px] font-medium">
+                                <input
+                                  type="checkbox"
+                                  checked={identityConfirmMismatch}
+                                  onChange={(e) =>
+                                    setIdentityConfirmMismatch(e.target.checked)
+                                  }
+                                  disabled={bindingIdentity}
+                                  className="mt-0.5 rounded border-amber-400"
+                                />
+                                <span>
+                                  Confirm binding verified Cloudflare identity (
+                                  {cfEmailDisplay}) to {emp.fullName} (
+                                  {empEmailDisplay})
+                                </span>
+                              </label>
+                            </div>
+                          )}
+
+                          {identityFeedback && (
+                            <FormFeedbackBanner
+                              feedback={identityFeedback}
+                              onDismiss={() => setIdentityFeedback(null)}
+                            />
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={
+                              bindingIdentity ||
+                              emp.status !== 'active' ||
+                              (needsEmailConfirmation && !identityConfirmMismatch)
+                            }
+                            className="w-full rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+                          >
+                            {bindingIdentity
+                              ? 'Verifying & Binding Identity...'
+                              : needsEmailConfirmation
+                                ? 'Confirm & Bind Cloudflare Access Identity'
+                                : 'Bind Current Cloudflare Access Identity'}
+                          </button>
+                        </form>
+                      );
+                    })()}
+                </div>
               </div>
             )}
           </Panel>

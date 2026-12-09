@@ -76,6 +76,13 @@ export interface EmployeeZoneAccessRecord {
   updatedAt: number;
 }
 
+export interface EmployeeExternalIdentityRecord {
+  id: string;
+  externalIssuer: string;
+  externalSubject: string;
+  createdAt: number;
+}
+
 export interface EmployeeDetailResponse {
   employee: EmployeeRecord;
   roles: {
@@ -86,4 +93,5 @@ export interface EmployeeDetailResponse {
   }[];
   effectiveOperationalPermissions: string[];
   zoneAccess: EmployeeZoneAccessRecord[];
+  externalIdentities?: EmployeeExternalIdentityRecord[];
 }

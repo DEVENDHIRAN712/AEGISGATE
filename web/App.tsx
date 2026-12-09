@@ -135,11 +135,13 @@ function ActiveModuleView({
   moduleId,
   client,
   organization,
+  adminEmail,
   onNavigate,
 }: {
   moduleId: ConsoleModuleId;
   client: AegisApiClient;
   organization: AuthorizedOrganization;
+  adminEmail: string;
   onNavigate: (module: ConsoleModuleId) => void;
 }) {
   switch (moduleId) {
@@ -159,6 +161,7 @@ function ActiveModuleView({
           client={client}
           orgId={organization.id}
           adminRole={organization.role}
+          adminEmail={adminEmail}
         />
       );
     case 'zones':
@@ -195,6 +198,7 @@ function ActiveModuleView({
           client={client}
           orgId={organization.id}
           adminRole={organization.role}
+          adminEmail={adminEmail}
         />
       );
     case 'locks':
@@ -479,6 +483,7 @@ export function App({
             moduleId={activeModule}
             client={client}
             organization={activeOrg}
+            adminEmail={auth.administrator.email}
             onNavigate={setActiveModule}
           />
         </main>
