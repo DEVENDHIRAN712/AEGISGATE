@@ -786,6 +786,258 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     }
   });
 
+  it('handles live Cloudflare get-identity responses without optional timestamps and isolates WARP vs Gateway/non-WARP evidence', async () => {
+    const nowMs = Date.now();
+    const token = await adminCfToken(
+      'alice.vance@northstar.example',
+      'cf-sub-alice-001',
+      nowMs,
+    );
+    const deviceJwt = await adminCfToken(
+      'dana.reeves@northstar.example',
+      'cf-sub-emp-dana-101',
+      nowMs,
+    );
+
+    // 1. Real staging Cloudflare get-identity payload (is_warp + is_gateway + rules without timestamps)
+    getIdentityBody = {
+      id: 'cf-sub-emp-dana-101',
+      name: 'Dana Reeves',
+      email: 'dana.reeves@northstar.example',
+      idp: { id: 'idp-1', type: 'onetimepin' },
+      geo: { country: 'IN' },
+      user_uuid: '00000000-0000-0000-0000-000000000001',
+      account_id: 'acct-staging-001',
+      iat: Math.floor(nowMs / 1000),
+      is_warp: true,
+      is_gateway: true,
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        'rule-warp-id': {
+          id: 'rule-warp-id',
+          type: 'warp',
+          rule_name: 'WARP Client Required',
+          success: true,
+        },
+        'rule-gateway-id': {
+          id: 'rule-gateway-id',
+          type: 'gateway',
+          rule_name: 'Cloudflare Gateway Required',
+          success: true,
+        },
+      },
+    };
+
+    const realShapeRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId, provider: 'cloudflare_access' }, nowMs },
+    );
+    expect(realShapeRes.status).toBe(200);
+    const realShapeEval = (
+      (await realShapeRes.json()) as { evaluation: PostureEvaluationResponse }
+    ).evaluation;
+    expect(realShapeEval.provider).toBe('cloudflare_access');
+    // WARP passes on verified is_warp=true; Gateway is never mapped to firewall/disk/os;
+    // disk_encryption, firewall, os_compliance remain UNKNOWN cleanly.
+    expect(realShapeEval.overallStatus).toBe('UNKNOWN');
+    expect(realShapeEval.reasonCode).toBe('posture_signal_unknown');
+    expect(
+      realShapeEval.checks.map((c) => [c.checkType, c.evaluationStatus]),
+    ).toEqual([
+      ['warp_connected', 'PASS'],
+      ['disk_encryption', 'UNKNOWN'],
+      ['firewall', 'UNKNOWN'],
+      ['os_compliance', 'UNKNOWN'],
+    ]);
+
+    // 2. Missing timestamps on non-WARP rules (even with success: true) do NOT cause 403 and NEVER promote to PASS
+    getIdentityBody = {
+      email: 'dana.reeves@northstar.example',
+      is_warp: true,
+      is_gateway: true,
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        r_warp: { type: 'warp', success: true },
+        r_gw: { type: 'gateway', success: true },
+        r_disk: { type: 'disk_encryption', rule_name: 'Disk', success: true },
+        r_fw: { type: 'firewall', rule_name: 'FW', success: true },
+        r_os: { type: 'os_version', rule_name: 'OS', success: true },
+      },
+    };
+    const noTsNonWarpRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId }, nowMs },
+    );
+    expect(noTsNonWarpRes.status).toBe(200);
+    const noTsNonWarpEval = (
+      (await noTsNonWarpRes.json()) as { evaluation: PostureEvaluationResponse }
+    ).evaluation;
+    expect(
+      noTsNonWarpEval.checks.map((c) => [c.checkType, c.evaluationStatus]),
+    ).toEqual([
+      ['warp_connected', 'PASS'],
+      ['disk_encryption', 'UNKNOWN'],
+      ['firewall', 'UNKNOWN'],
+      ['os_compliance', 'UNKNOWN'],
+    ]);
+
+    // 3. WARP FAIL when is_warp=false even if warp posture rule says success=true
+    getIdentityBody = {
+      email: 'dana.reeves@northstar.example',
+      is_warp: false,
+      is_gateway: true,
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        r_warp: { type: 'warp', success: true },
+      },
+    };
+    const isWarpFalseRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId }, nowMs },
+    );
+    expect(isWarpFalseRes.status).toBe(200);
+    const isWarpFalseEval = (
+      (await isWarpFalseRes.json()) as { evaluation: PostureEvaluationResponse }
+    ).evaluation;
+    expect(isWarpFalseEval.overallStatus).toBe('FAIL');
+    expect(
+      isWarpFalseEval.checks.find((c) => c.checkType === 'warp_connected')
+        ?.evaluationStatus,
+    ).toBe('FAIL');
+
+    // 4. Contradictory WARP evidence (is_warp=true + warp rule success=false) fails closed as FAIL
+    getIdentityBody = {
+      email: 'dana.reeves@northstar.example',
+      is_warp: true,
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        r_warp: { type: 'warp', success: false },
+      },
+    };
+    const contraWarpRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId }, nowMs },
+    );
+    expect(contraWarpRes.status).toBe(200);
+    const contraWarpEval = (
+      (await contraWarpRes.json()) as { evaluation: PostureEvaluationResponse }
+    ).evaluation;
+    expect(contraWarpEval.overallStatus).toBe('FAIL');
+    expect(
+      contraWarpEval.checks.find((c) => c.checkType === 'warp_connected')
+        ?.evaluationStatus,
+    ).toBe('FAIL');
+
+    // 5. WARP PASS only with verified is_warp=true (omitted is_warp does not PASS)
+    const nowIso = new Date(nowMs).toISOString();
+    getIdentityBody = {
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        r_warp: { type: 'warp', success: true, timestamp: nowIso },
+        r_disk: { type: 'disk_encryption', success: true, timestamp: nowIso },
+        r_fw: { type: 'firewall', success: true, timestamp: nowIso },
+        r_os: { type: 'os_version', success: true, timestamp: nowIso },
+      },
+    };
+    const missingIsWarpRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId }, nowMs },
+    );
+    expect(missingIsWarpRes.status).toBe(200);
+    const missingIsWarpEval = (
+      (await missingIsWarpRes.json()) as { evaluation: PostureEvaluationResponse }
+    ).evaluation;
+    expect(missingIsWarpEval.overallStatus).toBe('UNKNOWN');
+    expect(
+      missingIsWarpEval.checks.find((c) => c.checkType === 'warp_connected')
+        ?.evaluationStatus,
+    ).toBe('UNKNOWN');
+
+    // 6. When present, malformed / non-string / future timestamps remain strictly rejected (403)
+    for (const badTs of ['not-a-date', '', 123456]) {
+      getIdentityBody = {
+        email: 'dana.reeves@northstar.example',
+        is_warp: true,
+        device_id: 'cf-warp-dev-001',
+        devicePosture: {
+          r_warp: { type: 'warp', success: true, timestamp: badTs },
+        },
+      };
+      const badTsRes = await callApi(
+        'POST',
+        '/api/posture/evaluate',
+        {
+          'Cf-Access-Jwt-Assertion': token,
+          'X-Device-Access-Jwt': deviceJwt,
+          'X-Org-Id': 'org-northstar',
+        },
+        { body: { deviceId: enrolledDeviceId }, nowMs },
+      );
+      expect(badTsRes.status).toBe(403);
+      expect(((await badTsRes.json()) as AuthErrorResponse).code).toBe(
+        'posture_invalid_timestamp',
+      );
+    }
+
+    getIdentityBody = {
+      email: 'dana.reeves@northstar.example',
+      is_warp: true,
+      device_id: 'cf-warp-dev-001',
+      devicePosture: {
+        r_warp: {
+          type: 'warp',
+          success: true,
+          timestamp: new Date(nowMs + 120_000).toISOString(),
+        },
+      },
+    };
+    const futureTsRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': deviceJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId }, nowMs },
+    );
+    expect(futureTsRes.status).toBe(403);
+    expect(((await futureTsRes.json()) as AuthErrorResponse).code).toBe(
+      'posture_future_timestamp',
+    );
+  });
+
   it('rejects untrusted (pending/quarantined) and revoked devices', async () => {
     const token = await adminCfToken();
 

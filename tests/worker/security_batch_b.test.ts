@@ -389,25 +389,63 @@ describe('Security Remediation Batch B (F6, F7, F9, F12, F13)', () => {
       nowMs,
     );
 
-    // 1. Missing rule timestamp -> rejected (never replaced with nowSec)
+    // 1a. Missing optional timestamp on disk_encryption never manufactures PASS (remains UNKNOWN)
     getIdentityByTokenSub.set('cf-sub-emp-dana-101', {
       email: 'dana.reeves@northstar.example',
       device_id: 'cf-dev-batchb-001',
       is_warp: true,
       devicePosture: {
         r1: { type: 'warp', success: true },
+        r2: { type: 'disk_encryption', success: true },
+        r3: { type: 'firewall', success: true, timestamp: nowIso },
+        r4: { type: 'os_version', success: true, timestamp: nowIso },
+      },
+    });
+    const missingOptionalTsRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      aliceToken,
+      {
+        orgId: 'org-northstar',
+        nowMs,
+        body: { deviceId, deviceAccessJwt: danaDeviceJwt },
+      },
+    );
+    expect(missingOptionalTsRes.status).toBe(200);
+    const missingOptionalTsEval = (
+      (await missingOptionalTsRes.json()) as {
+        evaluation: PostureEvaluationResponse;
+      }
+    ).evaluation;
+    expect(missingOptionalTsEval.overallStatus).toBe('UNKNOWN');
+    expect(
+      missingOptionalTsEval.checks.find((c) => c.checkType === 'disk_encryption')
+        ?.evaluationStatus,
+    ).toBe('UNKNOWN');
+    expect(
+      missingOptionalTsEval.checks.find((c) => c.checkType === 'warp_connected')
+        ?.evaluationStatus,
+    ).toBe('PASS');
+
+    // 1b. Present but empty rule timestamp -> rejected with posture_invalid_timestamp
+    getIdentityByTokenSub.set('cf-sub-emp-dana-101', {
+      email: 'dana.reeves@northstar.example',
+      device_id: 'cf-dev-batchb-001',
+      is_warp: true,
+      devicePosture: {
+        r1: { type: 'warp', success: true, timestamp: '' },
         r2: { type: 'disk_encryption', success: true, timestamp: nowIso },
         r3: { type: 'firewall', success: true, timestamp: nowIso },
         r4: { type: 'os_version', success: true, timestamp: nowIso },
       },
     });
-    const missingTsRes = await callApi('POST', '/api/posture/evaluate', aliceToken, {
+    const emptyTsRes = await callApi('POST', '/api/posture/evaluate', aliceToken, {
       orgId: 'org-northstar',
       nowMs,
       body: { deviceId, deviceAccessJwt: danaDeviceJwt },
     });
-    expect(missingTsRes.status).toBe(403);
-    expect(((await missingTsRes.json()) as AuthErrorResponse).code).toBe(
+    expect(emptyTsRes.status).toBe(403);
+    expect(((await emptyTsRes.json()) as AuthErrorResponse).code).toBe(
       'posture_invalid_timestamp',
     );
 

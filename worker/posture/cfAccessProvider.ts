@@ -1,7 +1,4 @@
-import type {
-  PostureCheckType,
-  PostureStatus,
-} from '../../shared/types/posture';
+import type { PostureCheckType } from '../../shared/types/posture';
 import {
   normalizeTeamDomain,
   verifyCloudflareAccessJwt,
@@ -54,6 +51,7 @@ interface CfPostureRule {
 interface CfGetIdentityPayload {
   email?: unknown;
   is_warp?: unknown;
+  is_gateway?: unknown;
   device_id?: unknown;
   devicePosture?: Record<string, CfPostureRule>;
 }
@@ -90,12 +88,24 @@ const CF_RULE_TYPE_TO_CHECK: Record<string, PostureCheckType> = {
   os_compliance: 'os_compliance',
 };
 
-function parseRuleTimestampStrict(rawTs: unknown, nowSec: number): number {
+/**
+ * Validates rule timestamps when present.
+ * Cloudflare Access may omit the optional `timestamp` field on some rule types
+ * (returns `null`), whereas empty strings, non-strings, malformed dates,
+ * negative epochs, or >60s future skew are strictly rejected.
+ */
+function parseOptionalRuleTimestampStrict(
+  rawTs: unknown,
+  nowSec: number,
+): number | null {
+  if (rawTs === undefined || rawTs === null) {
+    return null;
+  }
   if (typeof rawTs !== 'string' || !rawTs.trim()) {
     throw new AuthError(
       403,
       'posture_invalid_timestamp',
-      'Cloudflare Access posture rule is missing a timestamp',
+      'Cloudflare Access posture rule contains an empty or non-string timestamp',
     );
   }
   const ms = Date.parse(rawTs.trim());
@@ -124,35 +134,118 @@ function parseRuleTimestampStrict(rawTs: unknown, nowSec: number): number {
   return tsSec;
 }
 
+function formatRuleNames(rules: CfPostureRule[]): string[] {
+  const names: string[] = [];
+  for (const rule of rules) {
+    if (typeof rule.rule_name === 'string' && rule.rule_name.trim()) {
+      names.push(rule.rule_name.trim());
+    }
+  }
+  return names;
+}
+
+function evaluateWarpCheck(
+  rules: CfPostureRule[],
+  nowSec: number,
+  isWarpFlag?: boolean,
+): PostureCheckObservation {
+  let oldestExplicitTs = Number.POSITIVE_INFINITY;
+  let anyExplicitFail = false;
+  let allRulesExplicitPass = true;
+
+  for (const rule of rules) {
+    const tsSec = parseOptionalRuleTimestampStrict(rule.timestamp, nowSec);
+    if (tsSec !== null && tsSec < oldestExplicitTs) {
+      oldestExplicitTs = tsSec;
+    }
+    if (rule.success === false) {
+      anyExplicitFail = true;
+      allRulesExplicitPass = false;
+    } else if (rule.success !== true) {
+      allRulesExplicitPass = false;
+    }
+  }
+
+  const names = formatRuleNames(rules);
+  const ruleDetail =
+    names.length > 0 ? `cf_access:${names.join(',')}` : 'cf_access:warp_rule';
+
+  if (isWarpFlag === false) {
+    return {
+      checkType: 'warp_connected',
+      result: 'FAIL',
+      observedAt: nowSec,
+      expiresAt: nowSec + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail:
+        rules.some((r) => r.success === true)
+          ? 'cf_access:is_warp=false_contradiction'
+          : 'cf_access:is_warp=false',
+    };
+  }
+
+  if (isWarpFlag !== true) {
+    const observedAt = Number.isFinite(oldestExplicitTs)
+      ? oldestExplicitTs
+      : nowSec;
+    return {
+      checkType: 'warp_connected',
+      result: anyExplicitFail ? 'FAIL' : 'UNKNOWN',
+      observedAt,
+      expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: anyExplicitFail ? ruleDetail : 'cf_access:is_warp_unverified',
+    };
+  }
+
+  // Verified is_warp === true from Cloudflare Access get-identity
+  if (rules.length === 0) {
+    return {
+      checkType: 'warp_connected',
+      result: 'PASS',
+      observedAt: nowSec,
+      expiresAt: nowSec + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: 'cf_access:is_warp=true',
+    };
+  }
+
+  const observedAt = Number.isFinite(oldestExplicitTs)
+    ? oldestExplicitTs
+    : nowSec;
+
+  if (anyExplicitFail) {
+    return {
+      checkType: 'warp_connected',
+      result: 'FAIL',
+      observedAt,
+      expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: `${ruleDetail}:warp_contradiction`,
+    };
+  }
+
+  if (!allRulesExplicitPass) {
+    return {
+      checkType: 'warp_connected',
+      result: 'UNKNOWN',
+      observedAt,
+      expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: `${ruleDetail}:warp_unconfirmed`,
+    };
+  }
+
+  return {
+    checkType: 'warp_connected',
+    result: 'PASS',
+    observedAt,
+    expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+    sourceDetail: ruleDetail,
+  };
+}
+
 function evaluateCfRuleGroup(
   rules: CfPostureRule[],
   checkType: PostureCheckType,
   nowSec: number,
-  extraBoolean?: boolean,
 ): PostureCheckObservation {
-  if (extraBoolean === false) {
-    for (const rule of rules) {
-      parseRuleTimestampStrict(rule.timestamp, nowSec);
-    }
-    return {
-      checkType,
-      result: 'FAIL',
-      observedAt: nowSec,
-      expiresAt: nowSec + DEFAULT_POSTURE_TTL_SEC,
-      sourceDetail: 'cf_access:is_warp=false',
-    };
-  }
-
   if (rules.length === 0) {
-    if (extraBoolean === true) {
-      return {
-        checkType,
-        result: 'PASS',
-        observedAt: nowSec,
-        expiresAt: nowSec + DEFAULT_POSTURE_TTL_SEC,
-        sourceDetail: 'cf_access:is_warp=true',
-      };
-    }
     return {
       checkType,
       result: 'UNKNOWN',
@@ -164,16 +257,16 @@ function evaluateCfRuleGroup(
 
   let anyFail = false;
   let allPass = true;
+  let missingTimestamp = false;
   let oldestObservedAt = Number.POSITIVE_INFINITY;
-  const names: string[] = [];
+  const names = formatRuleNames(rules);
 
   for (const rule of rules) {
-    const ruleTs = parseRuleTimestampStrict(rule.timestamp, nowSec);
-    if (ruleTs < oldestObservedAt) {
+    const ruleTs = parseOptionalRuleTimestampStrict(rule.timestamp, nowSec);
+    if (ruleTs === null) {
+      missingTimestamp = true;
+    } else if (ruleTs < oldestObservedAt) {
       oldestObservedAt = ruleTs;
-    }
-    if (typeof rule.rule_name === 'string' && rule.rule_name.trim()) {
-      names.push(rule.rule_name.trim());
     }
     if (rule.success === false) {
       anyFail = true;
@@ -183,19 +276,39 @@ function evaluateCfRuleGroup(
     }
   }
 
-  const result: PostureStatus = anyFail
-    ? 'FAIL'
-    : allPass
-      ? 'PASS'
-      : 'UNKNOWN';
+  const observedAt = Number.isFinite(oldestObservedAt)
+    ? oldestObservedAt
+    : nowSec;
+  const baseDetail =
+    names.length > 0 ? `cf_access:${names.join(',')}` : 'cf_access:rule';
+
+  if (anyFail) {
+    return {
+      checkType,
+      result: 'FAIL',
+      observedAt,
+      expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: baseDetail,
+    };
+  }
+
+  if (missingTimestamp) {
+    // Non-WARP device checks require trustworthy freshness; never manufacture PASS
+    return {
+      checkType,
+      result: 'UNKNOWN',
+      observedAt,
+      expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+      sourceDetail: `${baseDetail}:timestamp_missing`,
+    };
+  }
 
   return {
     checkType,
-    result,
-    observedAt: oldestObservedAt,
-    expiresAt: oldestObservedAt + DEFAULT_POSTURE_TTL_SEC,
-    sourceDetail:
-      names.length > 0 ? `cf_access:${names.join(',')}` : 'cf_access:rule',
+    result: allPass ? 'PASS' : 'UNKNOWN',
+    observedAt,
+    expiresAt: observedAt + DEFAULT_POSTURE_TTL_SEC,
+    sourceDetail: baseDetail,
   };
 }
 
@@ -394,7 +507,7 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
         );
       }
       seenRuleCheckTypes.add(mappedType);
-      parseRuleTimestampStrict(r.timestamp, nowSec);
+      parseOptionalRuleTimestampStrict(r.timestamp, nowSec);
     }
 
     const byType = (types: string[]) =>
@@ -406,12 +519,7 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       typeof payload.is_warp === 'boolean' ? payload.is_warp : undefined;
 
     const checks: PostureCheckObservation[] = [
-      evaluateCfRuleGroup(
-        byType(['warp']),
-        'warp_connected',
-        nowSec,
-        isWarpFlag,
-      ),
+      evaluateWarpCheck(byType(['warp']), nowSec, isWarpFlag),
       evaluateCfRuleGroup(byType(['disk_encryption']), 'disk_encryption', nowSec),
       evaluateCfRuleGroup(byType(['firewall']), 'firewall', nowSec),
       evaluateCfRuleGroup(
