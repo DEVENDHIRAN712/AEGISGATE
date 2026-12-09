@@ -596,6 +596,18 @@ export class AegisApiClient {
     );
   }
 
+  evaluateDevicePosture(
+    deviceId: string,
+  ): Promise<{ evaluation: PostureEvaluationResponse }> {
+    return this.requestJson('/api/posture/evaluate', {
+      method: 'POST',
+      body: {
+        deviceId,
+        provider: 'cloudflare_access',
+      },
+    });
+  }
+
   listLocks(filters?: {
     zoneId?: string;
     status?: SmartLockRegistryStatus;

@@ -221,6 +221,7 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
     let accessToken: string;
     let sessionIssuer: string;
     let sessionSubject: string;
+    let sessionEmail: string;
 
     if (explicitDeviceJwt) {
       const deviceClaims = await verifyCloudflareAccessJwt(explicitDeviceJwt, {
@@ -232,6 +233,7 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       accessToken = explicitDeviceJwt;
       sessionIssuer = deviceClaims.iss;
       sessionSubject = deviceClaims.sub;
+      sessionEmail = deviceClaims.email;
     } else if (ctx.authMethod === 'cloudflare_access') {
       const callerToken = extractAccessTokenFromRequest(ctx.request);
       if (!callerToken) {
@@ -244,6 +246,7 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       accessToken = callerToken;
       sessionIssuer = ctx.callerIdentity.issuer;
       sessionSubject = ctx.callerIdentity.subject;
+      sessionEmail = ctx.authenticatedEmail;
     } else {
       throw new AuthError(
         403,
@@ -342,15 +345,23 @@ export class CloudflareAccessPostureProvider implements PostureProvider {
       );
     }
 
-    if (typeof payload.email === 'string' && payload.email.trim()) {
-      const identityEmail = payload.email.trim().toLowerCase();
-      if (identityEmail !== ctx.deviceBinding.employeeEmail.toLowerCase()) {
-        return buildUnknownPostureResult(
-          nowSec,
-          'posture_employee_email_mismatch',
-          'Cloudflare Access get-identity email does not match device owner employee',
-        );
-      }
+    const identityEmail =
+      typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    if (!identityEmail) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_session_email_missing',
+        'Cloudflare Access get-identity email is missing or empty',
+      );
+    }
+
+    const expectedSessionEmail = sessionEmail.trim().toLowerCase();
+    if (!expectedSessionEmail || identityEmail !== expectedSessionEmail) {
+      return buildUnknownPostureResult(
+        nowSec,
+        'posture_session_email_mismatch',
+        'Cloudflare Access get-identity email does not match authenticated Cloudflare session email',
+      );
     }
 
     if (

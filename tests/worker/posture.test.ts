@@ -670,6 +670,122 @@ describe('Phase 5: Intelligent Device Posture Verification', () => {
     expect(crossRes.status).toBe(404);
   });
 
+  it('validates Cloudflare get-identity email against authenticated Cloudflare session email rather than employee directory email', async () => {
+    const token = await adminCfToken();
+    const mismatchedEmailSessionJwt = await adminCfToken(
+      'dana.personal@gmail.com',
+      'cf-sub-emp-dana-101',
+    );
+    const nowIso = new Date().toISOString();
+
+    // 1. Confirmed employee/Cloudflare email mismatch passes when verified (iss, sub) + session email match
+    getIdentityBody = {
+      email: 'dana.personal@gmail.com',
+      device_id: 'cf-warp-dev-001',
+      is_warp: true,
+      devicePosture: {
+        warp_rule: { type: 'warp', success: true, timestamp: nowIso },
+        disk_rule: { type: 'disk_encryption', success: true, timestamp: nowIso },
+        fw_rule: { type: 'firewall', success: true, timestamp: nowIso },
+        os_rule: { type: 'os_version', success: true, timestamp: nowIso },
+      },
+    };
+    const mismatchOkRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': mismatchedEmailSessionJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId, provider: 'cloudflare_access' } },
+    );
+    expect(mismatchOkRes.status).toBe(200);
+    const mismatchOkBody = (await mismatchOkRes.json()) as {
+      evaluation: PostureEvaluationResponse;
+    };
+    expect(mismatchOkBody.evaluation.overallStatus).toBe('PASS');
+    expect(mismatchOkBody.evaluation.provider).toBe('cloudflare_access');
+    expect(
+      mismatchOkBody.evaluation.checks.map((c) => [c.checkType, c.evaluationStatus]),
+    ).toEqual([
+      ['warp_connected', 'PASS'],
+      ['disk_encryption', 'PASS'],
+      ['firewall', 'PASS'],
+      ['os_compliance', 'PASS'],
+    ]);
+
+    // 2. get-identity email NOT matching authenticated Cloudflare session email fails closed as UNKNOWN
+    getIdentityBody = {
+      ...getIdentityBody,
+      email: 'someone.else@example.com',
+    };
+    const sessionMismatchRes = await callApi(
+      'POST',
+      '/api/posture/evaluate',
+      {
+        'Cf-Access-Jwt-Assertion': token,
+        'X-Device-Access-Jwt': mismatchedEmailSessionJwt,
+        'X-Org-Id': 'org-northstar',
+      },
+      { body: { deviceId: enrolledDeviceId, provider: 'cloudflare_access' } },
+    );
+    expect(sessionMismatchRes.status).toBe(200);
+    const sessionMismatchBody = (await sessionMismatchRes.json()) as {
+      evaluation: PostureEvaluationResponse;
+    };
+    expect(sessionMismatchBody.evaluation.overallStatus).toBe('UNKNOWN');
+    expect(sessionMismatchBody.evaluation.reasonCode).toBe(
+      'posture_session_email_mismatch',
+    );
+    expect(
+      sessionMismatchBody.evaluation.checks.map((c) => c.evaluationStatus),
+    ).toEqual(['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN']);
+
+    // 3. Missing, null, empty, or whitespace-only get-identity email fails closed as UNKNOWN
+    const baseIdentityBody = {
+      device_id: 'cf-warp-dev-001',
+      is_warp: true,
+      devicePosture: {
+        warp_rule: { type: 'warp', success: true, timestamp: nowIso },
+        disk_rule: { type: 'disk_encryption', success: true, timestamp: nowIso },
+        fw_rule: { type: 'firewall', success: true, timestamp: nowIso },
+        os_rule: { type: 'os_version', success: true, timestamp: nowIso },
+      },
+    };
+    const invalidEmails: Array<Record<string, unknown>> = [
+      { ...baseIdentityBody }, // missing
+      { ...baseIdentityBody, email: null }, // null
+      { ...baseIdentityBody, email: '' }, // empty
+      { ...baseIdentityBody, email: '   \t  ' }, // whitespace-only
+    ];
+
+    for (const candidateBody of invalidEmails) {
+      getIdentityBody = candidateBody;
+      const missingRes = await callApi(
+        'POST',
+        '/api/posture/evaluate',
+        {
+          'Cf-Access-Jwt-Assertion': token,
+          'X-Device-Access-Jwt': mismatchedEmailSessionJwt,
+          'X-Org-Id': 'org-northstar',
+        },
+        { body: { deviceId: enrolledDeviceId, provider: 'cloudflare_access' } },
+      );
+      expect(missingRes.status).toBe(200);
+      const missingBody = (await missingRes.json()) as {
+        evaluation: PostureEvaluationResponse;
+      };
+      expect(missingBody.evaluation.overallStatus).toBe('UNKNOWN');
+      expect(missingBody.evaluation.reasonCode).toBe(
+        'posture_session_email_missing',
+      );
+      expect(
+        missingBody.evaluation.checks.map((c) => c.evaluationStatus),
+      ).toEqual(['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN']);
+    }
+  });
+
   it('rejects untrusted (pending/quarantined) and revoked devices', async () => {
     const token = await adminCfToken();
 

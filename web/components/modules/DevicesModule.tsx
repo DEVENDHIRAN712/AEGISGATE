@@ -3,6 +3,7 @@ import type { MembershipRole } from '../../../shared/types/auth';
 import type { DeviceRecord, DeviceTrustStatus } from '../../../shared/types/devices';
 import type {
   DevicePostureInspectResponse,
+  PostureCheckType,
   PostureEvaluationResponse,
 } from '../../../shared/types/posture';
 import type { EmployeeDetailResponse, EmployeeRecord } from '../../../shared/types/rbac';
@@ -10,6 +11,7 @@ import type { AegisApiClient } from '../../api/client';
 import {
   bindDeviceCloudflareWarpId,
   enrollStagingBrowserDevice,
+  evaluateLiveCloudflarePosture,
   isStagingDeviceWorkflowEligible,
   SOFTWARE_ATTESTATION_NOTICE,
   type DeviceKeyStoreAdapter,
@@ -34,6 +36,13 @@ import {
   StatusBadge,
   type FormFeedback,
 } from '../ui';
+
+const ALL_POSTURE_CHECKS: readonly PostureCheckType[] = [
+  'warp_connected',
+  'disk_encryption',
+  'firewall',
+  'os_compliance',
+];
 
 const INDEXED_DB_KEY_STORE: DeviceKeyStoreAdapter = {
   generateAndStoreDeviceKeyPair,
@@ -78,6 +87,10 @@ export function DevicesModule({
   const [cfWarpInput, setCfWarpInput] = useState('');
   const [bindingWarp, setBindingWarp] = useState(false);
   const [warpFeedback, setWarpFeedback] = useState<FormFeedback | null>(null);
+
+  const [evaluatingPosture, setEvaluatingPosture] = useState(false);
+  const [postureEvalFeedback, setPostureEvalFeedback] =
+    useState<FormFeedback | null>(null);
 
   const devicesState = useAsyncResource<{
     organizationId: string;
@@ -162,6 +175,34 @@ export function DevicesModule({
       });
     } finally {
       setBindingWarp(false);
+    }
+  }
+
+  async function handleEvaluateLivePosture() {
+    if (evaluatingPosture || !selectedDevice) return;
+    setPostureEvalFeedback(null);
+    setEvaluatingPosture(true);
+    try {
+      const res = await evaluateLiveCloudflarePosture(client, {
+        hostname: resolvedHostname,
+        role: adminRole,
+        device: selectedDevice,
+      });
+      postureState.reload();
+      setPostureEvalFeedback({
+        kind: res.evaluation.overallStatus === 'PASS' ? 'success' : 'warning',
+        title: `Live Cloudflare posture evaluated: ${res.evaluation.overallStatus}`,
+        detail: `Provider: ${res.evaluation.provider} · Reason: ${res.evaluation.reasonCode}`,
+      });
+    } catch (err) {
+      const formatted = formatCreateErrorMessage(err);
+      setPostureEvalFeedback({
+        kind: 'error',
+        title: formatted.title,
+        detail: formatted.detail,
+      });
+    } finally {
+      setEvaluatingPosture(false);
     }
   }
 
@@ -513,7 +554,10 @@ export function DevicesModule({
                     return (
                       <tr
                         key={dev.id}
-                        onClick={() => setSelectedDeviceId(dev.id)}
+                        onClick={() => {
+                          setSelectedDeviceId(dev.id);
+                          setPostureEvalFeedback(null);
+                        }}
                         className={`cursor-pointer transition ${
                           isSelected ? 'bg-slate-100/80' : 'hover:bg-slate-50'
                         }`}
@@ -565,13 +609,58 @@ export function DevicesModule({
             ) : (
               <div className="space-y-4 text-xs">
                 {selectedDevice && (
-                  <div className="border-b border-slate-100 pb-3">
-                    <p className="text-sm font-semibold text-slate-900">
-                      {selectedDevice.deviceName}
-                    </p>
-                    <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                      Enrolled {formatEpochTimestamp(selectedDevice.enrolledAt)}
-                    </p>
+                  <div className="space-y-3 border-b border-slate-100 pb-3">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">
+                        {selectedDevice.deviceName}
+                      </p>
+                      <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                        Enrolled {formatEpochTimestamp(selectedDevice.enrolledAt)}
+                      </p>
+                    </div>
+
+                    {showStagingEnrollment && (
+                      <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-slate-700">
+                            Live Cloudflare Access / WARP Check
+                          </span>
+                          <StatusBadge label="Staging Owner" tone="info" />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleEvaluateLivePosture()}
+                          disabled={
+                            evaluatingPosture ||
+                            selectedDevice.trustStatus !== 'trusted'
+                          }
+                          className="w-full rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55"
+                        >
+                          {evaluatingPosture
+                            ? 'Evaluating Live Cloudflare Posture...'
+                            : 'Evaluate Live Cloudflare Posture'}
+                        </button>
+                        {selectedDevice.trustStatus !== 'trusted' ? (
+                          <p className="text-[11px] text-amber-700">
+                            Device trustStatus is{' '}
+                            <span className="font-mono">
+                              {selectedDevice.trustStatus}
+                            </span>
+                            ; only trusted, non-revoked devices can be evaluated.
+                          </p>
+                        ) : !selectedDevice.cfDeviceId ? (
+                          <p className="text-[11px] text-slate-500">
+                            No Cloudflare WARP Device ID bound yet; evaluation will fail closed as UNKNOWN until bound.
+                          </p>
+                        ) : null}
+                        {postureEvalFeedback && (
+                          <FormFeedbackBanner
+                            feedback={postureEvalFeedback}
+                            onDismiss={() => setPostureEvalFeedback(null)}
+                          />
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -597,32 +686,57 @@ export function DevicesModule({
                   />
                 ) : (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between text-slate-500">
-                      <span>
-                        Provider:{' '}
-                        <strong className="font-mono text-slate-800">
-                          {postureState.data.inspect.latestEvaluation.provider}
-                        </strong>
-                      </span>
-                      <span className="font-mono">
-                        {formatEpochTimestamp(
-                          postureState.data.inspect.latestEvaluation.evaluatedAt,
-                        )}
-                      </span>
+                    <div className="rounded-md border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-slate-500">
+                        <span>
+                          Provider:{' '}
+                          <strong className="font-mono text-slate-800">
+                            {postureState.data.inspect.latestEvaluation.provider}
+                          </strong>
+                        </span>
+                        <span className="font-mono">
+                          {formatEpochTimestamp(
+                            postureState.data.inspect.latestEvaluation.evaluatedAt,
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-500">
+                        <span>Overall Status:</span>
+                        <StatusBadge
+                          label={
+                            postureState.data.inspect.latestEvaluation
+                              .overallStatus
+                          }
+                          showDot
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-slate-500">
+                        <span>Reason Code:</span>
+                        <span className="truncate font-mono text-slate-800">
+                          {postureState.data.inspect.latestEvaluation.reasonCode}
+                        </span>
+                      </div>
                     </div>
-                    {postureState.data.inspect.latestEvaluation.checks.map(
-                      (chk) => (
+                    {ALL_POSTURE_CHECKS.map((checkType) => {
+                      const chk =
+                        postureState.data?.inspect.latestEvaluation?.checks.find(
+                          (item) => item.checkType === checkType,
+                        );
+                      return (
                         <div
-                          key={chk.id}
+                          key={chk?.id ?? checkType}
                           className="flex items-center justify-between rounded border border-slate-100 bg-white px-2.5 py-2"
                         >
                           <span className="font-mono text-slate-700">
-                            {chk.checkType}
+                            {checkType}
                           </span>
-                          <StatusBadge label={chk.evaluationStatus} showDot />
+                          <StatusBadge
+                            label={chk?.evaluationStatus ?? 'UNKNOWN'}
+                            showDot
+                          />
                         </div>
-                      ),
-                    )}
+                      );
+                    })}
                   </div>
                 )}
 

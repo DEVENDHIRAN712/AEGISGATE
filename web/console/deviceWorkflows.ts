@@ -7,6 +7,7 @@ import type {
   EcP256PublicJwk,
 } from '../../shared/types/devices';
 import type { AccessEnforcementResponse } from '../../shared/types/policy';
+import type { PostureEvaluationResponse } from '../../shared/types/posture';
 import type {
   AegisApiClient,
   BindEmployeeIdentityResult,
@@ -403,4 +404,31 @@ export async function bindDeviceCloudflareWarpId(
   return client.bindCloudflareDevice(options.device.id, {
     cfDeviceId: validatedCfDeviceId,
   });
+}
+
+export async function evaluateLiveCloudflarePosture(
+  client: AegisApiClient,
+  options: {
+    hostname: string | null | undefined;
+    role: MembershipRole;
+    device: DeviceRecord;
+  },
+): Promise<{ evaluation: PostureEvaluationResponse }> {
+  if (!isStagingDeviceWorkflowEligible(options.hostname, options.role)) {
+    throw new Error(
+      `Live Cloudflare posture evaluation is restricted to ${STAGING_DEMO_HOSTNAME} and organization_owner role.`,
+    );
+  }
+  if (!options.device?.id) {
+    throw new Error('Select an enrolled device to evaluate posture.');
+  }
+  if (
+    options.device.trustStatus === 'revoked' ||
+    options.device.trustStatus !== 'trusted'
+  ) {
+    throw new Error(
+      `Device '${options.device.deviceName}' (${options.device.id}) has trustStatus '${options.device.trustStatus}'; only trusted, non-revoked devices can run live Cloudflare posture evaluation.`,
+    );
+  }
+  return client.evaluateDevicePosture(options.device.id);
 }
